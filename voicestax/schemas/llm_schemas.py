@@ -15,6 +15,12 @@ class LLMResponse(BaseModel):
     @field_validator("response")
     @classmethod
     def strip_embedded_json(cls, v: str) -> str:
-        # Remove any trailing JSON blob the model accidentally appended
-        cleaned = re.sub(r'\{.*"intent".*\}', '', v, flags=re.DOTALL).strip()
+        # Remove a trailing JSON object containing an "intent" field.
+        cleaned = re.sub(
+            r'\s*\{[^{}]*"intent"\s*:\s*"[^"]+"[^{}]*\}\s*$',
+            '',
+            v,
+            flags=re.DOTALL,
+        ).strip()
+
         return cleaned or v

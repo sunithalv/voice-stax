@@ -265,15 +265,13 @@ class AssemblyAISTTProvider(BaseSTTProvider):
         self.log_prefix,
         )
 
+    
     async def send_audio(self, audio_chunk: bytes) -> None:
         """
-        Send raw PCM audio bytes to AssemblyAI.
+        Send raw PCM16 audio to AssemblyAI in chunks of at most 960 ms.
 
-        Audio is ignored when:
-        - streaming has not started,
-        - the WebSocket is unavailable,
-        - listening has stopped, or
-        - the provider is muted.
+        Splitting is performed here so that every caller, including
+        barge-in replay, is protected from oversized audio messages.
         """
 
         if (
@@ -291,20 +289,54 @@ class AssemblyAISTTProvider(BaseSTTProvider):
                 "AssemblyAI audio_chunk must be bytes"
             )
 
+        if not audio_chunk:
+            return
+
+        # Current VoiceStax audio format: mono PCM16.
+        bytes_per_second = self.sample_rate * 2
+
+        if len(audio_chunk) % 2 != 0:
+            raise STTStreamingError(
+                "AssemblyAI PCM16 audio must contain complete samples"
+            )
+
+        # Use 960 ms rather than the exact 1000 ms limit,
+        # leaving a small safety margin.
+        max_chunk_bytes = (
+            bytes_per_second * 960 // 1000
+        )
+
+        # Keep chunk boundaries aligned to 16-bit samples.
+        max_chunk_bytes -= max_chunk_bytes % 2
+
         async with self._send_lock:
             if self._muted:
-                logger.debug(
-                    "%s [AssemblyAI] Ignoring audio; provider was muted "
-                    "before the audio could be sent",
-                    self.log_prefix,
-                )
                 return
 
             if not self.is_streaming or self._ws is None:
                 return
+
             try:
-                # AssemblyAI v3 accepts raw binary audio frames.
-                await self._ws.send(audio_chunk)
+                for offset in range(0, len(audio_chunk), max_chunk_bytes):
+                    if self._muted:
+                        break
+
+                    if not self.is_streaming or self._ws is None:
+                        break
+
+                    chunk = audio_chunk[
+                        offset:offset + max_chunk_bytes
+                    ]
+
+                    await self._ws.send(chunk)
+
+                    logger.debug(
+                        "%s [AssemblyAI] Audio chunk sent: "
+                        "%d bytes (%.2f ms)",
+                        self.log_prefix,
+                        len(chunk),
+                        len(chunk) / bytes_per_second * 1000,
+                    )
 
             except websockets.exceptions.ConnectionClosed as exc:
                 self.is_streaming = False
@@ -331,22 +363,27 @@ class AssemblyAISTTProvider(BaseSTTProvider):
                     f"Failed to send audio to AssemblyAI: {exc}"
                 ) from exc
 
+
     def start_streaming(
         self,
         on_transcript: TranscriptCallback,
         on_error: ErrorCallback,
     ) -> None:
-        """
-        Start the AssemblyAI streaming task.
-
-        The method is intentionally non-async so the caller can start
-        streaming without blocking its WebSocket or audio loop.
-        """
+        """Start the AssemblyAI streaming task."""
 
         if self._is_listening:
             logger.debug(
                 "%s [AssemblyAI] start_streaming ignored; "
                 "provider is already listening",
+                self.log_prefix,
+            )
+            return
+
+        # Do not restart until the previous streaming task has finished.
+        if self._stream_task is not None and not self._stream_task.done():
+            logger.warning(
+                "%s [AssemblyAI] Cannot start a new stream: "
+                "previous stream is still shutting down",
                 self.log_prefix,
             )
             return
@@ -400,6 +437,31 @@ class AssemblyAISTTProvider(BaseSTTProvider):
 
         logger.info(
             "%s [AssemblyAI] Streaming stop requested",
+            self.log_prefix,
+        )
+        
+    async def stop_streaming_and_wait(self) -> None:
+        """Stop the AssemblyAI stream and wait for its cleanup to finish."""
+
+        stream_task = self._stream_task
+
+        if stream_task is None:
+            return
+
+        if stream_task is asyncio.current_task():
+            return
+
+        self.stop_streaming()
+
+        try:
+            await asyncio.shield(stream_task)
+
+        except asyncio.CancelledError:
+            if not stream_task.cancelled():
+                raise
+
+        logger.info(
+            "%s [AssemblyAI] Streaming task shutdown completed",
             self.log_prefix,
         )
 
@@ -569,12 +631,17 @@ class AssemblyAISTTProvider(BaseSTTProvider):
             self._is_listening = False
             self.is_streaming = False
             self._ws = None
+            pending_task = self._pending_unformatted_task
 
             if (
-                self._pending_unformatted_task
-                and not self._pending_unformatted_task.done()
+                pending_task
+                and not pending_task.done()
             ):
-                self._pending_unformatted_task.cancel()
+                pending_task.cancel()
+                await asyncio.gather(
+                    pending_task,
+                    return_exceptions=True,
+                )
 
             self._pending_unformatted_task = None
             self._pending_unformatted = ""
@@ -799,12 +866,13 @@ class AssemblyAISTTProvider(BaseSTTProvider):
         on_transcript: TranscriptCallback,
     ) -> None:
         """Emit a formatted final transcript immediately."""
-
-        if (
-            self._pending_unformatted_task
-            and not self._pending_unformatted_task.done()
-        ):
-            self._pending_unformatted_task.cancel()
+        pending_task = self._pending_unformatted_task
+        if (pending_task and not pending_task.done()):
+            pending_task.cancel()
+            await asyncio.gather(
+                pending_task,
+                return_exceptions=True,
+            )
             self._pending_unformatted_task = None
 
             logger.debug(
@@ -858,87 +926,54 @@ class AssemblyAISTTProvider(BaseSTTProvider):
             self.formatted_transcript_wait_ms,
             transcript,
         )
-
+   
     async def force_end_turn(
         self,
         fallback_callback: Optional[TranscriptCallback] = None,
-    ) -> None:
+    ) -> bool:
         """
-        Force AssemblyAI to finalize the current speech turn.
+        Send ForceEndpoint to AssemblyAI.
 
-        If AssemblyAI does not return a final transcript quickly enough,
-        the latest partial transcript can optionally be emitted through
-        fallback_callback.
+        Returns True when the endpoint request was sent,
+        or False when the provider is not connected.
         """
-        # Skip if another ForceEndpoint is already in flight; queued
-        # duplicates only delay the final transcript.
-        if self._force_endpoint_lock.locked():
-            return
 
         async with self._force_endpoint_lock:
             if self._ws is None or not self.is_streaming:
-                return
+                logger.warning(
+                    "%s [AssemblyAI] ForceEndpoint not sent: "
+                    "WebSocket is not ready",
+                    self.log_prefix,
+                )
+                return False
 
             try:
                 await self._ws.send(
-                    json.dumps(
-                        {
-                            "type": "ForceEndpoint",
-                        }
-                    )
+                    json.dumps({"type": "ForceEndpoint"})
                 )
 
                 logger.info(
                     "%s [AssemblyAI] ForceEndpoint sent",
                     self.log_prefix,
                 )
-
-                # if (
-                #     partial_at_interrupt
-                #     and self._last_partial == partial_at_interrupt
-                #     and fallback_callback
-                # ):
-                #     logger.info(
-                #         "%s [AssemblyAI] No final transcript received; "
-                #         "using latest partial as fallback: %s",
-                #         self.log_prefix,
-                #         partial_at_interrupt,
-                #     )
-                    
-                #     # Prevent the pending unformatted handler from emitting
-                #     # the same transcript after the fallback.
-
-                #     if self._pending_unformatted == partial_at_interrupt:
-                #         if (
-                #             self._pending_unformatted_task
-                #             and not self._pending_unformatted_task.done()
-                #         ):
-                #             self._pending_unformatted_task.cancel()
-
-                #         self._pending_unformatted_task = None
-                #         self._pending_unformatted = ""
-
-                #     self._last_partial = ""
-                #     fallback_callback(partial_at_interrupt, True)
+                return True
 
             except websockets.exceptions.ConnectionClosed as exc:
                 logger.error(
-                    "%s [AssemblyAI] force_end_turn failed because "
+                    "%s [AssemblyAI] ForceEndpoint failed: "
                     "WebSocket is closed: %s",
                     self.log_prefix,
                     exc,
                 )
-
                 raise STTConnectionError(
                     f"AssemblyAI WebSocket closed during force_end_turn: {exc}"
                 ) from exc
 
             except Exception as exc:
                 logger.exception(
-                    "%s [AssemblyAI] force_end_turn failed",
+                    "%s [AssemblyAI] ForceEndpoint failed",
                     self.log_prefix,
                 )
-
                 raise STTStreamingError(
                     f"AssemblyAI force_end_turn failed: {exc}"
                 ) from exc

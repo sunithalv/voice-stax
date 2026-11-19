@@ -66,6 +66,10 @@
 button{flex:1;padding:10px;border:none;border-radius:8px;cursor:pointer}
 .start{background:var(--green)}
 .stop{background:#ff3d3d;color:white}
+button:disabled {
+    opacity: 0.45;
+    cursor: not-allowed;
+}
 #status {
     display: inline-flex;
     align-items: center;
@@ -153,14 +157,32 @@ const stopBtn = document.getElementById("stop");
 const clearBtn = document.getElementById("clear");
 const downloadBtn = document.getElementById("download");
 
-function setButtonsEnabled(enabled) {
-    startBtn.disabled = !enabled;
-    stopBtn.disabled = !enabled;
-    clearBtn.disabled = !enabled;
-    downloadBtn.disabled = !enabled;
+let systemReady = false;
+let sessionActive = false;
+
+function updateButtons() {
+    const connected =
+        systemReady &&
+        ws &&
+        ws.readyState === WebSocket.OPEN;
+
+    startBtn.disabled = !connected || sessionActive;
+    stopBtn.disabled = !connected || !sessionActive;
+
+    clearBtn.disabled = !connected;
+    downloadBtn.disabled = !connected;
+
+    console.log("[BUTTON STATE]", {
+        systemReady,
+        sessionActive,
+        wsState: ws?.readyState,
+        connected,
+        startDisabled: startBtn.disabled,
+        stopDisabled: stopBtn.disabled
+    });
 }
 
-setButtonsEnabled(false);
+updateButtons();
 
 function addMsg(type, text) {
 
@@ -407,6 +429,14 @@ async function playPCMChunk(bytes) {
     const startTime = nextPcmStartTime > now
         ? nextPcmStartTime
         : now + PCM_PREBUFFER_SECONDS;
+    
+    
+    console.log("[AUDIO CONTEXT]", {
+    state: playbackAudioContext.state,
+    sampleRate: playbackAudioContext.sampleRate,
+    currentTime: playbackAudioContext.currentTime,
+    startTime: startTime
+    });
 
     sourceNode.start(startTime);
 
@@ -468,7 +498,9 @@ function connect() {
                     "Connected"
                 );
 
-                setButtonsEnabled(true);
+                systemReady = true;
+                sessionActive = false;
+                updateButtons();
 
                 return;
             }
@@ -632,6 +664,14 @@ function connect() {
 
                 assistantSpeaking = false;
 
+                sessionActive = false;
+                updateButtons();
+                console.log("[SESSION ENDED]", {
+                    systemReady,
+                    sessionActive,
+                    wsState: ws?.readyState
+                });
+
                 return;
             }
 
@@ -697,7 +737,9 @@ function connect() {
                 "Connection failed"
             );
 
-            setButtonsEnabled(false);
+            systemReady = false;
+            sessionActive = false;
+            updateButtons();
         };
 
         ws.onclose = () => {
@@ -707,7 +749,9 @@ function connect() {
                 "Disconnected"
             );
 
-            setButtonsEnabled(false);
+            systemReady = false;
+            sessionActive = false;
+            updateButtons();
 
             stopMic();
         };
@@ -715,26 +759,57 @@ function connect() {
     }, 500);
 }
 
-document.getElementById("start").onclick = async () => {
+startBtn.onclick = async () => {
 
-    const unlock = new Audio();
-    unlock.play().catch(() => {});
-
-    if (!ws || ws.readyState !== WebSocket.OPEN) {
-        console.error("WebSocket not connected");
+    if (
+        !systemReady ||
+        sessionActive ||
+        !ws ||
+        ws.readyState !== WebSocket.OPEN
+    ) {
         return;
     }
+
+    sessionActive = true;
+    updateButtons();
 
     listeningReady = false;
     bufferingAudio = false;
     pendingAudioFrames = [];
 
-    await startMic();
+    try {
+        const unlock = new Audio();
+        unlock.play().catch(() => {});
 
-    ws.send(JSON.stringify({ type: "start" }));
+        await startMic();
+
+        if (!ws || ws.readyState !== WebSocket.OPEN) {
+            throw new Error("WebSocket disconnected");
+        }
+
+        ws.send(JSON.stringify({ type: "start" }));
+
+    } catch (error) {
+
+        console.error("Unable to start voice session:", error);
+
+        stopMic();
+
+        sessionActive = false;
+        updateButtons();
+
+        setConnectionStatus("disconnected", "Unable to start");
+    }
 };
 
-document.getElementById("stop").onclick = () => {
+stopBtn.onclick = () => {
+
+    if (!sessionActive) {
+        return;
+    }
+
+    sessionActive = false;
+    updateButtons();
 
     listeningReady = false;
     bufferingAudio = false;

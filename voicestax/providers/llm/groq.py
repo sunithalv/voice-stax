@@ -177,13 +177,14 @@ class GroqLLMProvider(BaseLLMProvider):
                 f"Groq API validation failed: {exc}"
             ) from exc
 
-    def stream_chat(self, messages):
-        """
-        Stream a chat completion from Groq.
-
-        The returned object is the Groq streaming response iterator.
-        The caller can iterate over it and process each streamed chunk.
-        """
+    
+    def _create_stream(
+        self,
+        messages,
+        *,
+        use_json_mode: bool,
+    ):
+        """Create a Groq streaming response."""
 
         if not messages:
             raise LLMStreamingError(
@@ -197,20 +198,21 @@ class GroqLLMProvider(BaseLLMProvider):
             "max_tokens": self.max_tokens,
         }
 
-        # Forward additional provider-specific parameters such as:
-        # temperature, top_p, stop, seed, response_format, tools, etc.
-        #
-        # Groq will validate whether a particular parameter is supported
-        # by the selected model and endpoint.
-        params.update(self.extra_config)
+        extra_config = dict(self.extra_config)
 
-        # Do not log the complete messages because they may contain
-        # private conversation content or customer information.
+        # Remove strict JSON mode only for the recovery request.
+        if not use_json_mode:
+            extra_config.pop("response_format", None)
+
+        params.update(extra_config)
+
         logger.debug(
             "%s [Groq] Starting chat stream. "
-            "model=%s, message_count=%s, parameter_keys=%s",
+            "model=%s, json_mode=%s, message_count=%s, "
+            "parameter_keys=%s",
             self.log_prefix,
             self.model,
+            use_json_mode,
             len(messages),
             sorted(params.keys()),
         )
@@ -238,3 +240,17 @@ class GroqLLMProvider(BaseLLMProvider):
             raise LLMStreamingError(
                 f"Groq chat streaming failed: {exc}"
             ) from exc
+
+    def stream_chat(self, messages):
+        """Normal streaming request using configured JSON mode."""
+        return self._create_stream(
+            messages,
+            use_json_mode=True,
+        )
+
+    def stream_chat_without_json_mode(self, messages):
+        """Recovery request without Groq's strict JSON response format."""
+        return self._create_stream(
+            messages,
+            use_json_mode=False,
+        )

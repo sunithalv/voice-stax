@@ -48,6 +48,7 @@ def create_router(settings: VoiceSettings, custom_llm_provider=None) -> APIRoute
 
         agent = None
         conversation_started = False
+        session_stopping = False
 
         first_speaker = settings.first_speaker or "assistant"
         # Determine the greeting message based on the first speaker configuration
@@ -170,40 +171,63 @@ def create_router(settings: VoiceSettings, custom_llm_provider=None) -> APIRoute
                 })
             except Exception as e:
                 logger.error(f"WebSocket error sending transcription: {e}")
+                
         # Helper function to send error messages to the frontend
         async def send_error_message(message: str):
             try:
                 await websocket.send_json({"type": "error", "message": message})
             except Exception as e:
                 logger.error(f"WebSocket error sending error message: {e}")
+        
+        async def _stop_stt_and_wait():
+            """Stop STT and wait for shutdown when the provider supports it."""
+            stop_and_wait = getattr(
+                session.stt_provider,
+                "stop_streaming_and_wait",
+                None,
+            )
+
+            if callable(stop_and_wait):
+                await stop_and_wait()
+            else:
+                session.stt_provider.stop_streaming()
                 
+        # Track background tasks so they can be cancelled during Stop.
+        transcript_tasks: set[asyncio.Task] = set()
+        reconnect_tasks: set[asyncio.Task] = set() 
+        transcript_processing_lock = asyncio.Lock() 
+              
         async def _process_final_transcript(
             text: str,
             speech_end_time: float,
             stt_final_time: float,
         ) -> None:
-            """Process a final STT transcript in a predictable order."""
+            """Process final transcripts sequentially."""
 
-            try:
-                # Send the recognized user transcript to the browser first.
-                await send_transcription(text)
+            async with transcript_processing_lock:
+                try:
+                    await send_transcription(text)
 
-            except Exception:
-                logger.exception(
-                    "%s Failed to send user transcription",
-                    log_prefix,
+                except Exception:
+                    logger.exception(
+                        "%s Failed to send user transcription",
+                        log_prefix,
+                    )
+
+                await _handle_message(
+                    text,
+                    speech_end_time,
+                    stt_final_time,
                 )
-
-            # Continue processing even if displaying the transcript failed.
-            await _handle_message(text, speech_end_time, stt_final_time)
 
         # Events from local VAD and AssemblyAI can arrive in either order.
         # Pair them in FIFO order before processing a final transcript.
         pending_speech_end_times = deque()
-        pending_final_transcripts = deque()
+        pending_final_transcripts = deque()       
+        MAX_VALID_STT_LATENCY_SECONDS = 10.0
 
         def _dispatch_paired_transcripts() -> None:
-            """Dispatch final transcripts only when a VAD end timestamp exists."""
+            """Pair transcripts and endpoint timestamps, rejecting stale pairs."""
 
             while (
                 pending_speech_end_times
@@ -212,12 +236,30 @@ def create_router(settings: VoiceSettings, custom_llm_provider=None) -> APIRoute
                 speech_end_time = pending_speech_end_times.popleft()
                 text, stt_final_time = pending_final_transcripts.popleft()
 
-                logger.info(
-                    "%s [STT] Pairing final transcript with VAD speech end",
-                    log_prefix,
-                )
+                latency_seconds = stt_final_time - speech_end_time
 
-                asyncio.create_task(
+                if (
+                    latency_seconds < 0
+                    or latency_seconds > MAX_VALID_STT_LATENCY_SECONDS
+                ):
+                    logger.warning(
+                        "%s [STT] Timestamp mismatch: "
+                        "speech_end_to_final=%.2f seconds. "
+                        "STT latency will not be measured for this turn.",
+                        log_prefix,
+                        latency_seconds,
+                    )
+                    speech_end_time = 0.0
+
+                else:
+                    logger.info(
+                        "%s [STT] Valid transcript/timestamp pair: "
+                        "latency=%.2f ms",
+                        log_prefix,
+                        latency_seconds * 1000,
+                    )
+
+                task = asyncio.create_task(
                     _process_final_transcript(
                         text,
                         speech_end_time,
@@ -225,10 +267,17 @@ def create_router(settings: VoiceSettings, custom_llm_provider=None) -> APIRoute
                     )
                 )
 
+                transcript_tasks.add(task)
+                task.add_done_callback(transcript_tasks.discard)
+
+
         # Callback for receiving transcripts from the STT provider.
         def on_transcript(text: str, is_final: bool) -> None:
             """Queue final transcripts until their VAD timestamps are available."""
 
+            if session_stopping or not conversation_started:
+                return
+            
             if not text or not is_final:
                 return
 
@@ -259,12 +308,16 @@ def create_router(settings: VoiceSettings, custom_llm_provider=None) -> APIRoute
 
         async def _reconnect_stt() -> None:
             """Re-open the STT stream after the provider connection drops."""
+            if session_stopping or not conversation_started:
+                return
             nonlocal stt_reconnecting
             if stt_reconnecting:
                 return
             stt_reconnecting = True
             try:
                 for attempt in range(1, 4):
+                    if session_stopping or not conversation_started:
+                        return
                     # Let the old stream task finish its cleanup first.
                     old_task = getattr(session.stt_provider, "_stream_task", None)
                     if old_task is not None and not old_task.done():
@@ -299,9 +352,15 @@ def create_router(settings: VoiceSettings, custom_llm_provider=None) -> APIRoute
                 stt_reconnecting = False
 
         def on_error(e: Exception):
+            if session_stopping:
+                return
+
             asyncio.create_task(send_error_message(str(e)))
+
             if isinstance(e, STTConnectionError) and conversation_started:
-                asyncio.create_task(_reconnect_stt())
+                task = asyncio.create_task(_reconnect_stt())
+                reconnect_tasks.add(task)
+                task.add_done_callback(reconnect_tasks.discard)
 
         # Helper function to handle user messages, send them to the agent, and manage session state
         async def _handle_message(
@@ -366,13 +425,14 @@ def create_router(settings: VoiceSettings, custom_llm_provider=None) -> APIRoute
                 conversation_started = False
                 agent.reset_session_ended()
                 try:
-                    session.stt_provider.stop_streaming()
+                    await _stop_stt_and_wait()
                 except Exception as e:
-                    logger.warning(
-                        "%s STT stop error: %s",
+                    logger.exception(
+                        "%s Failed to stop STT during Stop: %s",
                         log_prefix,
                         e,
                     )
+                    raise
                 session.reset_session()
 
                 try:
@@ -389,6 +449,12 @@ def create_router(settings: VoiceSettings, custom_llm_provider=None) -> APIRoute
         # otherwise real sentences get chopped into fragments like "Oh."
         endpoint_speech_frames = 0
         MIN_ENDPOINT_SPEECH_FRAMES = 10  # 200 ms at 20 ms frames
+        endpoint_rms_stats = {
+            "count": 0,
+            "sum": 0.0,
+            "min": None,
+            "max": None,
+        }
         BARGE_IN_MIN_FRAMES = 25  # 500 ms of sustained speech to interrupt TTS
         barge_in_rms_response_key = None
         barge_in_rms_stats = {
@@ -471,25 +537,56 @@ def create_router(settings: VoiceSettings, custom_llm_provider=None) -> APIRoute
 
         # Strong references so background endpoint tasks aren't garbage-collected.
         endpoint_tasks: set[asyncio.Task] = set()       
-
-        async def _force_end_turn() -> None:
+       
+        async def _force_end_turn(speech_end_time: float) -> None:
             force_endpoint_start = time.perf_counter()
+
+            logger.debug(
+                "%s [STT] Endpoint timestamp queued. Pending=%d",
+                log_prefix,
+                len(pending_speech_end_times),
+            )
+
             try:
-                await session.stt_provider.force_end_turn(
+                sent = await session.stt_provider.force_end_turn(
                     fallback_callback=on_transcript
                 )
+
+                if sent is False:
+                    # The provider did not send ForceEndpoint.
+                    try:
+                        pending_speech_end_times.remove(speech_end_time)
+                    except ValueError:
+                        pass
+
+                    logger.warning(
+                        "%s [STT] ForceEndpoint was not sent; "
+                        "discarded its timestamp",
+                        log_prefix,
+                    )
+                    return
+
+                logger.info(
+                    "%s [STT] ForceEndpoint call completed: %.2f ms",
+                    log_prefix,
+                    (time.perf_counter() - force_endpoint_start) * 1000,
+                )
+
+                # A transcript might have arrived before the timestamp
+                # was available for pairing.
+                _dispatch_paired_transcripts()
+
             except Exception:
+                try:
+                    pending_speech_end_times.remove(speech_end_time)
+                except ValueError:
+                    pass
+
                 logger.exception(
                     "%s [STT] ForceEndpoint failed",
                     log_prefix,
                 )
-                return
 
-            logger.info(
-                "%s [STT] ForceEndpoint call completed: %.2f ms",
-                log_prefix,
-                (time.perf_counter() - force_endpoint_start) * 1000,
-            )
         
         # Helper function to check if STT can receive audio (ready and not muted)
         def _stt_can_receive_audio() -> bool:
@@ -521,6 +618,7 @@ def create_router(settings: VoiceSettings, custom_llm_provider=None) -> APIRoute
             nonlocal endpoint_speech_frames
             nonlocal barge_in_confirmed
             nonlocal barge_in_rms_response_key
+            nonlocal endpoint_rms_stats
             try:
                 
                 # Process through VAD
@@ -540,6 +638,25 @@ def create_router(settings: VoiceSettings, custom_llm_provider=None) -> APIRoute
                     assistant_speaking = (
                         session.state == "speaking" and session.is_speaking
                     )
+
+                    # Diagnostic only: measure VAD-positive frames outside TTS.
+                    if is_speech and not assistant_speaking:
+                        frame_rms = _pcm16_frame_rms(frame)
+
+                        endpoint_rms_stats["count"] += 1
+                        endpoint_rms_stats["sum"] += frame_rms
+
+                        current_min = endpoint_rms_stats["min"]
+                        current_max = endpoint_rms_stats["max"]
+
+                        endpoint_rms_stats["min"] = (
+                            frame_rms if current_min is None
+                            else min(current_min, frame_rms)
+                        )
+                        endpoint_rms_stats["max"] = (
+                            frame_rms if current_max is None
+                            else max(current_max, frame_rms)
+                        )
                     if assistant_speaking:
                         response_key = (
                             session.current_response_id,
@@ -623,25 +740,35 @@ def create_router(settings: VoiceSettings, custom_llm_provider=None) -> APIRoute
                         barge_in_speech_frames = 0
                         # Wait until AudioManager has completed TTS cleanup
                         # and unmuted the STT provider.
-                        if await _wait_for_stt_ready_after_barge_in():
-
+                        if await _wait_for_stt_ready_after_barge_in():                            
                             if stt_send_buffer:
                                 logger.info(
-                                    "%s [BARGE-IN] Replaying %d buffered bytes to STT",
+                                    "%s [BARGE-IN] Replaying %d buffered bytes to STT in 3200-byte batches",
                                     log_prefix,
                                     len(stt_send_buffer),
                                 )
 
-                                await session.stt_provider.send_audio(
-                                    bytes(stt_send_buffer)
-                                )
+                                while len(stt_send_buffer) >= 3200:
+                                    audio_batch = bytes(stt_send_buffer[:3200])
 
-                                stt_send_buffer.clear()
+                                    await session.stt_provider.send_audio(audio_batch)
+
+                                    # Remove only the batch successfully sent.
+                                    del stt_send_buffer[:3200]
+
+                                    logger.debug(
+                                        "%s [BARGE-IN] Sent replay batch: %d bytes",
+                                        log_prefix,
+                                        len(audio_batch),
+                                    )
 
                                 logger.info(
-                                    "%s [BARGE-IN] Buffered audio replay complete",
+                                    "%s [BARGE-IN] Buffered audio replay complete; "
+                                    "%d bytes retained for subsequent audio",
                                     log_prefix,
+                                    len(stt_send_buffer),
                                 )
+
                     
                     # Maximum segment duration: flush audio, but do NOT end the STT turn.
                     if "max_utterance" in events:
@@ -682,7 +809,24 @@ def create_router(settings: VoiceSettings, custom_llm_provider=None) -> APIRoute
                             "%s [VAD] Speech ended",
                             log_prefix,
                         )
+                        if endpoint_rms_stats["count"]:
+                            logger.info(
+                                "%s [VAD RMS SHADOW] state=%s frames=%d "
+                                "rms_min=%.2f rms_max=%.2f rms_avg=%.2f",
+                                log_prefix,
+                                session.state,
+                                endpoint_rms_stats["count"],
+                                endpoint_rms_stats["min"],
+                                endpoint_rms_stats["max"],
+                                endpoint_rms_stats["sum"] / endpoint_rms_stats["count"],
+                            )
 
+                        endpoint_rms_stats = {
+                            "count": 0,
+                            "sum": 0.0,
+                            "min": None,
+                            "max": None,
+                        }
                         speech_frames_in_turn = endpoint_speech_frames
                         endpoint_speech_frames = 0
 
@@ -702,18 +846,6 @@ def create_router(settings: VoiceSettings, custom_llm_provider=None) -> APIRoute
                         # transcript while local VAD was detecting silence.
                         pending_speech_end_times.append(speech_end_time)
 
-                        logger.debug(
-                            "%s [VAD] Queued speech-end timestamp. "
-                            "Pending timestamps=%d | Pending transcripts=%d",
-                            log_prefix,
-                            len(pending_speech_end_times),
-                            len(pending_final_transcripts),
-                        )
-
-                        # If AssemblyAI's final transcript arrived early,
-                        # pair it with this timestamp now.
-                        _dispatch_paired_transcripts()
-
                         # Make sure STT is ready before sending buffered audio.
                         if not _stt_can_receive_audio():
                             logger.info(
@@ -723,8 +855,13 @@ def create_router(settings: VoiceSettings, custom_llm_provider=None) -> APIRoute
                             )
 
                             if not await _wait_for_stt_ready_after_barge_in():
+                                try:
+                                    pending_speech_end_times.remove(speech_end_time)
+                                except ValueError:
+                                    pass
                                 logger.warning(
-                                    "%s [STT] Provider not ready; retaining buffered audio",
+                                    "%s [STT] Provider not ready; discarding "
+                                    "buffered speech and endpoint timestamp",
                                     log_prefix,
                                 )
                                 continue
@@ -753,7 +890,9 @@ def create_router(settings: VoiceSettings, custom_llm_provider=None) -> APIRoute
                             log_prefix,
                         )
 
-                        task = asyncio.create_task(_force_end_turn())
+                        task = asyncio.create_task(
+                            _force_end_turn(speech_end_time)
+                        )
                         endpoint_tasks.add(task)
                         task.add_done_callback(endpoint_tasks.discard)
                     
@@ -762,8 +901,14 @@ def create_router(settings: VoiceSettings, custom_llm_provider=None) -> APIRoute
                     "%s Audio processing failed ",
                     log_prefix
                 )
-                if isinstance(e, STTConnectionError) and conversation_started:
-                    asyncio.create_task(_reconnect_stt())
+                if (
+                    isinstance(e, STTConnectionError)
+                    and conversation_started
+                    and not session_stopping
+                ):
+                    task = asyncio.create_task(_reconnect_stt())
+                    reconnect_tasks.add(task)
+                    task.add_done_callback(reconnect_tasks.discard)
 
         # Main loop 
         try:
@@ -800,6 +945,16 @@ def create_router(settings: VoiceSettings, custom_llm_provider=None) -> APIRoute
                     try:
                         # Send a greeting_started message to the frontend to indicate that the greeting is about to be played
                         await websocket.send_json({"type": "greeting_started"})
+                        # Open websocket and connect to STT provider for streaming
+                        session.stt_provider.start_streaming(
+                            on_transcript=on_transcript,
+                            on_error=on_error,
+                        )
+                        
+                        logger.info(
+                            "%s STT connection task scheduled",
+                            log_prefix,
+                        )
                     except Exception as e:
                         raise WebSocketError(f"Failed to send greeting_started: {e}") from e
                     # If greeting message is set
@@ -848,16 +1003,7 @@ def create_router(settings: VoiceSettings, custom_llm_provider=None) -> APIRoute
                         await websocket.send_json({"type": "greeting_done"})
                     except Exception as e:
                         raise WebSocketError(f"Failed to send greeting_done: {e}") from e
-                    # Open websocket and connect to STT provider for streaming
-                    session.stt_provider.start_streaming(
-                        on_transcript=on_transcript,
-                        on_error=on_error,
-                    )
                     
-                    logger.info(
-                        "%s STT streaming started",
-                        log_prefix,
-                    )
                     
                     # Wait for STT provider to be ready before accepting audio
                     wait_attempts = 0
@@ -913,15 +1059,94 @@ def create_router(settings: VoiceSettings, custom_llm_provider=None) -> APIRoute
                         "%s Stop requested by frontend",
                         log_prefix,
                     )
-                    _log_and_reset_barge_in_rms("session_stopped")
+
+                    # Prevent new audio, transcripts and reconnect attempts.
+                    session_stopping = True
                     stt_accepting = False
+                    conversation_started = False
+
+                    _log_and_reset_barge_in_rms("session_stopped")
+                    
+                    # Cancel active transcript/LLM/TTS processing first.
+                    for task in transcript_tasks:
+                        task.cancel()
+
+                    if transcript_tasks:
+                        await asyncio.gather(
+                            *transcript_tasks,
+                            return_exceptions=True,
+                        )
+                        transcript_tasks.clear()
+
+                    # Cancel pending ForceEndpoint operations.
+                    for task in endpoint_tasks:
+                        task.cancel()
+
+                    if endpoint_tasks:
+                        await asyncio.gather(
+                            *endpoint_tasks,
+                            return_exceptions=True,
+                        )
+                        endpoint_tasks.clear()
+
+                    # Cancel any pending STT reconnect operations.
+                    for task in reconnect_tasks:
+                        task.cancel()
+
+                    if reconnect_tasks:
+                        await asyncio.gather(
+                            *reconnect_tasks,
+                            return_exceptions=True,
+                        )
+                        reconnect_tasks.clear()
+
+                    # Cancel active TTS.
+                    try:
+                        await agent._cancel_tts(
+                            websocket,
+                            send_stop_audio=True,
+                        )
+                    except Exception:
+                        logger.exception(
+                            "%s Failed to cancel TTS during Stop",
+                            log_prefix,
+                        )
+
+                    # Stop STT and wait for its streaming task to finish.
+                    try:
+                        await _stop_stt_and_wait()
+                    except Exception:
+                        logger.exception(
+                            "%s Failed to stop STT during Stop",
+                            log_prefix,
+                        )
+                        raise
+
+                    # Reset buffers and VAD.
                     vad_manager.reset()
                     vad_buffer.clear()
                     stt_send_buffer.clear()
+                    early_audio_buffer.clear()
+
                     pending_speech_end_times.clear()
                     pending_final_transcripts.clear()
-                    session.stt_provider.stop_streaming()
-                    break
+
+                    barge_in_speech_frames = 0
+                    endpoint_speech_frames = 0
+                    barge_in_confirmed = False
+
+                    # Reset session only after outstanding processing has stopped.
+                    session.reset_session()
+                    agent.reset_session_ended()
+
+                    logger.info(
+                        "%s Voice session stopped; browser WebSocket remains open",
+                        log_prefix,
+                    )
+
+                    # Remain in the receive loop for another Start request.
+                    session_stopping = False
+                    continue
                 
                 # User interrupts the assistant while it is speaking. Stops TTS and resets VAD and buffers.
                 # elif data.get("type") == "interrupt":
@@ -960,6 +1185,20 @@ def create_router(settings: VoiceSettings, custom_llm_provider=None) -> APIRoute
             )
             _log_and_reset_barge_in_rms("session_cleanup")
             stt_accepting = False
+            session_stopping = True
+            conversation_started = False
+            
+            # Cancel outstanding transcript/LLM/TTS processing tasks.
+            for task in transcript_tasks:
+                task.cancel()
+
+            if transcript_tasks:
+                await asyncio.gather(
+                    *transcript_tasks,
+                    return_exceptions=True,
+                )
+                transcript_tasks.clear()
+                
             # Cancel any normal-response TTS task before closing the WebSocket.
             # Do not try to send clear_audio during cleanup.
             try:
@@ -990,13 +1229,30 @@ def create_router(settings: VoiceSettings, custom_llm_provider=None) -> APIRoute
                 )
 
                 endpoint_tasks.clear()
+                
+            # Cancel outstanding reconnect tasks.
+            for task in reconnect_tasks:
+                task.cancel()
+
+            if reconnect_tasks:
+                await asyncio.gather(
+                    *reconnect_tasks,
+                    return_exceptions=True,
+                )
+                reconnect_tasks.clear()
             vad_manager.reset()
             vad_buffer.clear()
             stt_send_buffer.clear()
             pending_speech_end_times.clear()
             pending_final_transcripts.clear()
-            if session.stt_provider and session.stt_provider.is_listening():
-                session.stt_provider.stop_streaming()
+            try:
+                await _stop_stt_and_wait()
+            except Exception:
+                logger.exception(
+                    "%s Failed to stop STT during cleanup",
+                    log_prefix,
+                )
+                raise
             session.reset_session()
             if websocket.client_state != WebSocketState.DISCONNECTED:
                 await websocket.close()

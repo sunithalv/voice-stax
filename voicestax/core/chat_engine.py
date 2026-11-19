@@ -254,6 +254,48 @@ class ChatEngine:
             return "end_conversation"
 
         return "conversation"
+    
+    @staticmethod
+    def _extract_provider_error(exc):
+        """Extract API error details from an exception or its causes."""
+
+        current = exc
+        visited = set()
+
+        while current is not None and id(current) not in visited:
+            visited.add(id(current))
+
+            body = getattr(current, "body", None)
+
+            if isinstance(body, dict):
+                error = body.get("error")
+
+                details = error if isinstance(error, dict) else body
+
+                error_code = (
+                    details.get("code")
+                    or body.get("code")
+                )
+
+                failed_generation = details.get(
+                    "failed_generation"
+                )
+
+                if failed_generation is None:
+                    failed_generation = body.get(
+                        "failed_generation"
+                    )
+
+                if error_code or failed_generation is not None:
+                    return error_code, failed_generation, body
+
+            current = (
+                current.__cause__
+                or current.__context__
+            )
+
+        return None, None, None
+
 
     def _fallback_response(
         self,
@@ -306,6 +348,7 @@ class ChatEngine:
         self,
         messages: list[dict[str, str]],
         session,
+        disable_json_mode: bool = False,
     ) -> tuple[str, float | None]:
         """
         Execute the synchronous provider stream in a worker thread.
@@ -321,9 +364,24 @@ class ChatEngine:
             # Start timing immediately before requesting the stream.
             request_start = time.perf_counter()
 
-            stream = self.llm_client.stream_chat(
-                messages=messages
-            )
+            if disable_json_mode:
+                fallback_stream = getattr(
+                    self.llm_client,
+                    "stream_chat_without_json_mode",
+                    None,
+                )
+
+                if not callable(fallback_stream):
+                    raise LLMError(
+                        "LLM provider does not support retry without JSON mode"
+                    )
+
+                stream = fallback_stream(messages=messages)
+
+            else:
+                stream = self.llm_client.stream_chat(
+                    messages=messages
+                )
 
             for chunk in stream:
                 if session.cancel_event.is_set():
@@ -436,46 +494,74 @@ class ChatEngine:
             )
             
             # Check if the session was interrupted during streaming (e.g., by barge-in).
-            interrupted = session.cancel_event.is_set()
-
-        
+            interrupted = session.cancel_event.is_set()       
         except Exception as exc:
-            error_body = getattr(exc, "body", None)
 
-            # Some LLM JSON-mode failures include the generated plain text
-            # in the error body. Recover it when it is available.
-            failed_generation = None
+            error_code, failed_generation, error_body = (
+                self._extract_provider_error(exc)
+            )
 
-            if isinstance(error_body, dict):
-                failed_generation = error_body.get(
-                    "failed_generation"
+            # Targeted recovery for Groq JSON validation failures
+            # where Groq rejected the request without returning
+            # a usable failed_generation.
+            if (
+                error_code == "json_validate_failed"
+                and not (
+                    isinstance(failed_generation, str)
+                    and failed_generation.strip()
+                )
+                and not session.cancel_event.is_set()
+            ):
+                logger.warning(
+                    "%s [LLM] Groq JSON validation failed "
+                    "with empty generation. Retrying once "
+                    "without strict JSON mode.",
+                    session.log_prefix(),
                 )
 
-                # Some SDK errors wrap the API body in an "error" object.
-                if isinstance(error_body.get("error"), dict):
-                    failed_generation = (
-                        failed_generation
-                        or error_body["error"].get("failed_generation")
+                try:
+                    full_response, llm_ttft = (
+                        await self._stream_response(
+                            messages=messages,
+                            session=session,
+                            disable_json_mode=True,
+                        )
                     )
 
-            if (
+                    interrupted = session.cancel_event.is_set()
+
+                except Exception as retry_exc:
+                    logger.error(
+                        "%s [LLM] Retry without JSON mode failed: "
+                        "%s: %s",
+                        session.log_prefix(),
+                        type(retry_exc).__name__,
+                        retry_exc,
+                    )
+
+                    if history and history[-1] is user_message:
+                        history.pop()
+
+                    raise LLMError(
+                        f"LLM recovery retry failed: {retry_exc}"
+                    ) from retry_exc
+
+            elif (
                 isinstance(failed_generation, str)
                 and failed_generation.strip()
                 and not session.cancel_event.is_set()
             ):
-                recovered_text = failed_generation.strip()
-
                 logger.warning(
                     "%s [LLM] Recovering plain-text generation "
                     "after provider JSON validation failure",
                     session.log_prefix(),
                 )
 
-                full_response = recovered_text
+                full_response = failed_generation.strip()
                 interrupted = False
 
             else:
-                # Remove the user message because the LLM request failed.
+                # Remove the user message because the request failed.
                 if history and history[-1] is user_message:
                     history.pop()
 
