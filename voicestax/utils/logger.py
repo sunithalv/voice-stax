@@ -1,73 +1,73 @@
-# VoiceStax/voicestax/utils/logger.py
-
+import atexit
 import logging
+import queue
 import sys
+from logging.handlers import QueueHandler, QueueListener, RotatingFileHandler
 from pathlib import Path
-from logging.handlers import RotatingFileHandler
 
-# ── Library logger ───────────────────────────────────────────────────────────
 logger = logging.getLogger("voicestax")
 logger.addHandler(logging.NullHandler())
 
-# Default log file at project root
 _DEFAULT_LOG_FILE = Path(__file__).parent.parent.parent / "voicestax.log"
-
+_listener: QueueListener | None = None
 
 
 def setup_logging(
     level: str = "INFO",
     mode: str = "both",                  # "console" | "file" | "both"
     log_file: str | Path = _DEFAULT_LOG_FILE,
-    max_bytes: int = 5 * 1024 * 1024,   # 5 MB
-    backup_count: int = 3,#3 backup log files
+    max_bytes: int = 5 * 1024 * 1024,
+    backup_count: int = 3,
 ) -> logging.Logger:
-    """
-    Call this once from your application entry point (e.g. main.py).
+    global _listener
 
-    Examples
-    --------
-    Default (console + file, INFO level):
-        setup_logging()
+    # Re-calls: stop the previous background writer first.
+    if _listener is not None:
+        _listener.stop()
+        _listener = None
 
-    Console only:
-        setup_logging(mode="console")
-
-    File only, verbose:
-        setup_logging(mode="file", level="DEBUG")
-
-    Custom log file:
-        setup_logging(log_file="logs/myapp.log")
-    """
     _logger = logging.getLogger("voicestax")
     _logger.setLevel(getattr(logging, level.upper(), logging.INFO))
-    _logger.handlers.clear()           # avoid duplicate handlers on re-calls
-    _logger.propagate = False          # ← don't bubble up to app's root logger
+    _logger.handlers.clear()
+    _logger.propagate = False
 
     formatter = logging.Formatter(
-    "[%(asctime)s] [%(levelname)s] %(name)s: %(message)s",
-    datefmt="%Y-%m-%d %H:%M:%S",
-    )   
+        "[%(asctime)s] [%(levelname)s] %(name)s: %(message)s",
+        datefmt="%Y-%m-%d %H:%M:%S",
+    )
+
+    handlers: list[logging.Handler] = []
+    resolved_log_file = None
 
     if mode in ("console", "both"):
         console_handler = logging.StreamHandler(sys.stdout)
         console_handler.setFormatter(formatter)
-        _logger.addHandler(console_handler)
+        handlers.append(console_handler)
 
     if mode in ("file", "both"):
-        log_file = Path(log_file).resolve()
-        log_file.parent.mkdir(parents=True, exist_ok=True)
-
+        resolved_log_file = Path(log_file).resolve()
+        resolved_log_file.parent.mkdir(parents=True, exist_ok=True)
         file_handler = RotatingFileHandler(
-            log_file,
+            resolved_log_file,
             maxBytes=max_bytes,
             backupCount=backup_count,
             encoding="utf-8",
         )
         file_handler.setFormatter(formatter)
-        _logger.addHandler(file_handler)
-        _logger.info(f"Logging to: {log_file}")
+        handlers.append(file_handler)
 
-    # ── Session start banner ─────────────────────────────────────────────────
+    if handlers:
+        # The event loop only puts records on a queue. A background
+        # thread does the slow console and disk writes.
+        log_queue: queue.SimpleQueue = queue.SimpleQueue()
+        _listener = QueueListener(log_queue, *handlers, respect_handler_level=True)
+        _listener.start()
+        atexit.register(_listener.stop)
+        _logger.addHandler(QueueHandler(log_queue))
+
+    if resolved_log_file is not None:
+        _logger.info(f"Logging to: {resolved_log_file}")
+
     _logger.info("=" * 60)
     _logger.info("  VoiceStax logging initialized")
     _logger.info("=" * 60)

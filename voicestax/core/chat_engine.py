@@ -349,6 +349,7 @@ class ChatEngine:
         messages: list[dict[str, str]],
         session,
         disable_json_mode: bool = False,
+        speech=None
     ) -> tuple[str, float | None]:
         """
         Execute the synchronous provider stream in a worker thread.
@@ -408,6 +409,8 @@ class ChatEngine:
                             )
 
                         full_response += delta.content
+                        if speech:
+                            speech.push_token(delta.content) 
 
                 except (AttributeError, IndexError, TypeError) as exc:
                     logger.warning(
@@ -415,7 +418,8 @@ class ChatEngine:
                         session.log_prefix(),
                         exc,
                     )
-
+            if speech is not None and not session.cancel_event.is_set():
+                speech.flush()                              
             return full_response, first_token_latency
 
         system_prompt = next(
@@ -437,11 +441,22 @@ class ChatEngine:
 
         return await asyncio.to_thread(consume_stream)
 
+    async def get_intent_and_response(self, 
+                                      user_text: str, 
+                                      session, 
+                                      speech=None) -> LLMResponse:
+        try:
+            return await self._get_intent_and_response(user_text, 
+                                                       session, speech)
+        finally:
+            if speech is not None:
+                speech.close()
 
-    async def get_intent_and_response(
+    async def _get_intent_and_response(
         self,
         user_text: str,
         session,
+        speech=None
     ) -> LLMResponse:
         """
         Generate an intent and response using one LLM call.
@@ -491,6 +506,7 @@ class ChatEngine:
             full_response, llm_ttft = await self._stream_response(
                 messages=messages,
                 session=session,
+                speech=speech,
             )
             
             # Check if the session was interrupted during streaming (e.g., by barge-in).
@@ -524,7 +540,7 @@ class ChatEngine:
                         await self._stream_response(
                             messages=messages,
                             session=session,
-                            disable_json_mode=True,
+                            disable_json_mode=True
                         )
                     )
 
@@ -657,7 +673,8 @@ class ChatEngine:
             )
 
             # 1) Ask the model once to reformat its own reply as JSON.
-            if getattr(session.settings, "llm_json_retry", True):
+            if (getattr(session.settings, "llm_json_retry", True)
+            and not (speech is not None and speech.pushed)):
                 parsed = await self._retry_for_json(
                     messages, full_response, session
                 )
@@ -675,6 +692,9 @@ class ChatEngine:
                 parsed = self._fallback_response(
                     full_response, user_text, session
                 )
+        
+        if speech is not None and not speech.pushed and parsed.response:   # NEW
+            speech.push_text(parsed.response)
 
         # Append the assistant's response to the session conversation history 
         # Store the assistant turn in the same JSON shape the system prompt

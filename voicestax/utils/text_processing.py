@@ -38,10 +38,9 @@ def _normalize_for_match(text: str) -> str:
     """
     return clean_text(re.sub(r"[^\w\s']", " ", text))
 
-
+# Normalize phrases for matching, removing empty strings and stripping whitespace.
 def _normalize_phrases(phrases) -> set[str]:
     return {_normalize_for_match(p) for p in phrases if p and p.strip()}
-
 
 def matches_phrase(text: str, phrases, max_words: int | None = None) -> bool:
     """Match user text against configured phrases.
@@ -126,3 +125,11 @@ def prepare_text_for_tts(text: str) -> str:
     text = re.sub(r"\s+", " ", text)
 
     return text.strip()
+
+# ------------------ Truncate for Speech ----------------
+def truncate_for_speech(text: str, max_chars: int = 450) -> str:
+    if len(text) <= max_chars:
+        return text
+    cut = text[:max_chars]
+    end = max(cut.rfind(". "), cut.rfind("? "), cut.rfind("! "))
+    return cut[: end + 1] if end > max_chars * 0.5 else cut.rsplit(" ", 1)[0] + "."

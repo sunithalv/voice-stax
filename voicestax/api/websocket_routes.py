@@ -9,6 +9,7 @@ import json
 import math
 import struct
 import time
+import numpy as np
 from collections import deque
 from voicestax.session.voice_session import SessionData
 from voicestax.core.voice_agent import VoiceAgent
@@ -22,6 +23,23 @@ from voicestax.providers.llm.factory import get_llm_provider
 from voicestax.providers.vad.factory import get_vad_provider
 from voicestax.utils.exceptions import ProviderInitializationError, WebSocketError, WebSocketConnectionError,TTSError, STTConnectionError
 from voicestax.utils.logger import logger
+
+import sys, threading, traceback
+
+_loop_heartbeat = time.perf_counter()
+_loop_thread_id = None
+
+def _loop_watchdog():
+    while True:
+        time.sleep(0.05)
+        if _loop_thread_id and time.perf_counter() - _loop_heartbeat > 0.2:
+            frame = sys._current_frames().get(_loop_thread_id)
+            if frame:
+                logger.warning("[LOOP BLOCKED] main-thread stack:\n%s",
+                               "".join(traceback.format_stack(frame)))
+            time.sleep(0.5)
+
+threading.Thread(target=_loop_watchdog, daemon=True).start()
 
 
 # Creates the WebSocket router for the voice chat endpoint.
@@ -97,6 +115,19 @@ def create_router(settings: VoiceSettings, custom_llm_provider=None) -> APIRoute
             
             # Add the audio manager and voice configuration to the session
             session.tts_provider = audio_manager
+            
+            # Warm up the providers to reduce latency on the first request
+            async def _warm_providers():
+                loop = asyncio.get_running_loop()
+                tasks = []
+                for p in (llm_provider, tts_provider):
+                    fn = getattr(p, "warmup", None)   # custom providers (e.g. your RAG one) may not have it
+                    if callable(fn):
+                        tasks.append(loop.run_in_executor(None, fn))
+                if tasks:
+                    await asyncio.gather(*tasks, return_exceptions=True)
+
+            warmup_task = asyncio.create_task(_warm_providers())
 
             # Initialize the voice agent with the session, audio manager, and chat engine
             agent = VoiceAgent(
@@ -224,49 +255,39 @@ def create_router(settings: VoiceSettings, custom_llm_provider=None) -> APIRoute
         # Pair them in FIFO order before processing a final transcript.
         pending_speech_end_times = deque()
         pending_final_transcripts = deque()       
-        MAX_VALID_STT_LATENCY_SECONDS = 10.0
+        MAX_PAIR_AGE_SECONDS = 5.0  # a VAD end older than this can't belong to this final
 
         def _dispatch_paired_transcripts() -> None:
-            """Pair transcripts and endpoint timestamps, rejecting stale pairs."""
+            while pending_final_transcripts:
+                text, stt_final_time = pending_final_transcripts[0]
 
-            while (
-                pending_speech_end_times
-                and pending_final_transcripts
-            ):
-                speech_end_time = pending_speech_end_times.popleft()
-                text, stt_final_time = pending_final_transcripts.popleft()
+                # Drop orphaned VAD end times (no transcript ever arrived for them).
+                while (pending_speech_end_times
+                    and stt_final_time - pending_speech_end_times[0] > MAX_PAIR_AGE_SECONDS):
+                    stale = pending_speech_end_times.popleft()
+                    logger.warning("%s [STT] Dropped orphan speech-end (%.1fs old)",
+                                log_prefix, stt_final_time - stale)
 
-                latency_seconds = stt_final_time - speech_end_time
-
-                if (
-                    latency_seconds < 0
-                    or latency_seconds > MAX_VALID_STT_LATENCY_SECONDS
-                ):
-                    logger.warning(
-                        "%s [STT] Timestamp mismatch: "
-                        "speech_end_to_final=%.2f seconds. "
-                        "STT latency will not be measured for this turn.",
-                        log_prefix,
-                        latency_seconds,
-                    )
-                    speech_end_time = 0.0
-
+                # Newest VAD end that happened BEFORE this final transcript.
+                candidates = [t for t in pending_speech_end_times if t <= stt_final_time]
+                if candidates:
+                    speech_end_time = candidates[-1]
+                    while pending_speech_end_times and pending_speech_end_times[0] <= speech_end_time:
+                        pending_speech_end_times.popleft()   # consume it and anything older
+                elif pending_speech_end_times:
+                    # Final arrived BEFORE local VAD ended (AssemblyAI endpointed first).
+                    pending_speech_end_times.popleft()
+                    speech_end_time = 0.0                     # STT latency not meaningful
                 else:
-                    logger.info(
-                        "%s [STT] Valid transcript/timestamp pair: "
-                        "latency=%.2f ms",
-                        log_prefix,
-                        latency_seconds * 1000,
-                    )
+                    break  # wait for the VAD end time (or the next final)
+
+                pending_final_transcripts.popleft()
+                if speech_end_time:
+                    logger.info("%s [STT] Paired: latency=%.2f ms", log_prefix,
+                                (stt_final_time - speech_end_time) * 1000)
 
                 task = asyncio.create_task(
-                    _process_final_transcript(
-                        text,
-                        speech_end_time,
-                        stt_final_time,
-                    )
-                )
-
+                    _process_final_transcript(text, speech_end_time, stt_final_time))
                 transcript_tasks.add(task)
                 task.add_done_callback(transcript_tasks.discard)
 
@@ -282,6 +303,13 @@ def create_router(settings: VoiceSettings, custom_llm_provider=None) -> APIRoute
                 return
 
             stt_final_time = time.perf_counter()
+            
+            logger.info(
+                "%s [STT TIMING] Final transcript callback | "
+                "monotonic=%.6f",
+                log_prefix,
+                stt_final_time,
+            )
 
             pending_final_transcripts.append(
                 (text, stt_final_time)
@@ -463,16 +491,20 @@ def create_router(settings: VoiceSettings, custom_llm_provider=None) -> APIRoute
         }
         
         # RMS calculation for little-endian signed PCM16 audio
-        def _pcm16_frame_rms(frame: bytes) -> float:
-            """Return linear RMS for one little-endian signed PCM16 frame."""
-            sample_count = len(frame) // 2
-            if sample_count == 0:
-                return 0.0
-            sum_squares = sum(
-                sample * sample
-                for (sample,) in struct.iter_unpack("<h", frame[:sample_count * 2])
-            )
-            return math.sqrt(sum_squares / sample_count)
+        try:
+            def _pcm16_frame_rms(frame: bytes) -> float:
+                n = len(frame) // 2
+                if n == 0:
+                    return 0.0
+                a = np.frombuffer(frame, dtype="<i2", count=n).astype(np.float64)
+                return float(np.sqrt(np.mean(a * a)))
+        except ImportError:
+            def _pcm16_frame_rms(frame: bytes) -> float:
+                sample_count = len(frame) // 2
+                if sample_count == 0:
+                    return 0.0
+                total = sum(s * s for (s,) in struct.iter_unpack("<h", frame[:sample_count * 2]))
+                return math.sqrt(total / sample_count)
 
         def _log_and_reset_barge_in_rms(reason: str) -> None:
             """Log one response-period snapshot, then clear it atomically."""
@@ -540,6 +572,14 @@ def create_router(settings: VoiceSettings, custom_llm_provider=None) -> APIRoute
        
         async def _force_end_turn(speech_end_time: float) -> None:
             force_endpoint_start = time.perf_counter()
+            
+            logger.info(
+                "%s [STT TIMING] ForceEndpoint initiated | "
+                "speech_end_to_forceendpoint_start=%.2f ms | monotonic=%.6f",
+                log_prefix,
+                (force_endpoint_start - speech_end_time) * 1000,
+                force_endpoint_start,
+            )
 
             logger.debug(
                 "%s [STT] Endpoint timestamp queued. Pending=%d",
@@ -551,6 +591,8 @@ def create_router(settings: VoiceSettings, custom_llm_provider=None) -> APIRoute
                 sent = await session.stt_provider.force_end_turn(
                     fallback_callback=on_transcript
                 )
+                
+                force_endpoint_completed = time.perf_counter()
 
                 if sent is False:
                     # The provider did not send ForceEndpoint.
@@ -567,9 +609,11 @@ def create_router(settings: VoiceSettings, custom_llm_provider=None) -> APIRoute
                     return
 
                 logger.info(
-                    "%s [STT] ForceEndpoint call completed: %.2f ms",
+                    "%s [STT TIMING] ForceEndpoint completed | "
+                    "call_duration=%.2f ms | monotonic=%.6f",
                     log_prefix,
-                    (time.perf_counter() - force_endpoint_start) * 1000,
+                    (force_endpoint_completed - force_endpoint_start) * 1000,
+                    force_endpoint_completed,
                 )
 
                 # A transcript might have arrived before the timestamp
@@ -629,6 +673,8 @@ def create_router(settings: VoiceSettings, custom_llm_provider=None) -> APIRoute
                     del vad_buffer[:FRAME_SIZE]
 
                     is_speech = vad.is_speech(frame)
+                    
+                    frame_rms = _pcm16_frame_rms(frame)
 
                     events = vad_manager.process_frame(is_speech)
 
@@ -641,8 +687,6 @@ def create_router(settings: VoiceSettings, custom_llm_provider=None) -> APIRoute
 
                     # Diagnostic only: measure VAD-positive frames outside TTS.
                     if is_speech and not assistant_speaking:
-                        frame_rms = _pcm16_frame_rms(frame)
-
                         endpoint_rms_stats["count"] += 1
                         endpoint_rms_stats["sum"] += frame_rms
 
@@ -672,7 +716,7 @@ def create_router(settings: VoiceSettings, custom_llm_provider=None) -> APIRoute
                         barge_in_rms_response_key = response_key
                         _add_barge_in_rms(
                             is_speech,
-                            _pcm16_frame_rms(frame),
+                            frame_rms,
                         )
                     elif barge_in_rms_response_key is not None:
                         _log_and_reset_barge_in_rms("assistant_stopped")
@@ -680,6 +724,10 @@ def create_router(settings: VoiceSettings, custom_llm_provider=None) -> APIRoute
                     # Buffer speech audio for STT.
                     if is_speech:
                         endpoint_speech_frames += 1
+                        
+                        if endpoint_speech_frames >= MIN_ENDPOINT_SPEECH_FRAMES:
+                            session.last_activity_time = time.time()
+                            
                         stt_send_buffer.extend(frame)
 
                         if (len(stt_send_buffer) >= 3200
@@ -806,8 +854,9 @@ def create_router(settings: VoiceSettings, custom_llm_provider=None) -> APIRoute
                         session.speech_end_time = speech_end_time
 
                         logger.info(
-                            "%s [VAD] Speech ended",
+                            "%s [STT TIMING] VAD speech ended | monotonic=%.6f",
                             log_prefix,
+                            speech_end_time,
                         )
                         if endpoint_rms_stats["count"]:
                             logger.info(
@@ -839,6 +888,7 @@ def create_router(settings: VoiceSettings, custom_llm_provider=None) -> APIRoute
                                 log_prefix,
                                 speech_frames_in_turn,
                             )
+                            stt_send_buffer.clear()
                             continue
 
                         # Queue the timestamp BEFORE any further await.
@@ -909,6 +959,67 @@ def create_router(settings: VoiceSettings, custom_llm_provider=None) -> APIRoute
                     task = asyncio.create_task(_reconnect_stt())
                     reconnect_tasks.add(task)
                     task.add_done_callback(reconnect_tasks.discard)
+                    
+        async def _loop_lag_monitor():
+            global _loop_heartbeat, _loop_thread_id
+            _loop_thread_id = threading.get_ident()
+            interval = 0.05
+            try:
+                while True:
+                    t = time.perf_counter()
+                    await asyncio.sleep(interval)
+                    _loop_heartbeat = time.perf_counter()
+                    lag = (_loop_heartbeat - t - interval) * 1000
+                    if lag > 100:
+                        logger.warning("%s [LOOP LAG] event loop blocked ~%.0f ms", log_prefix, lag)
+            finally:
+                _loop_thread_id = None   # stops the watchdog when the session ends
+
+        lag_task = asyncio.create_task(_loop_lag_monitor())
+        
+        # Idle watchdog: if the user stops speaking for a while, prompt them to continue or end session.
+        async def _idle_watchdog():
+            nonlocal stt_accepting, conversation_started
+            idle_limit = settings.idle_timeout_seconds
+            if idle_limit <= 0:
+                return
+            prompts = settings.idle_prompts
+            count = 0
+            while True:
+                await asyncio.sleep(0.5)
+                if not (conversation_started and stt_accepting) or session_stopping:
+                    count = 0
+                    continue
+                if session.state == "processing":
+                    count = 0                      # the user spoke; start over
+                    continue
+                if session.state != "listening":
+                    continue
+                if time.time() - session.last_activity_time < idle_limit:
+                    continue
+                try:
+                    if count < len(prompts):
+                        text = prompts[count]
+                        count += 1
+                        logger.info("%s [IDLE] Prompting user (%d/%d)", log_prefix, count, len(prompts))
+                        await agent.speak_idle_prompt(websocket, text)
+                    else:
+                        logger.info("%s [IDLE] No response; ending session", log_prefix)
+                        await agent._handle_terminal_response(
+                            websocket=websocket,
+                            intent="end_conversation",
+                            response=settings.idle_goodbye,
+                        )
+                        stt_accepting = False
+                        conversation_started = False
+                        agent.reset_session_ended()
+                        await _stop_stt_and_wait()
+                        session.reset_session()
+                        count = 0
+                except Exception:
+                    logger.exception("%s [IDLE] Idle handling failed", log_prefix)
+
+        idle_task = asyncio.create_task(_idle_watchdog())
 
         # Main loop 
         try:
@@ -942,6 +1053,10 @@ def create_router(settings: VoiceSettings, custom_llm_provider=None) -> APIRoute
                 # User clicks start.Prevents the user from starting the session twice.
                 if data.get("type") == "start" and not conversation_started:
                     conversation_started = True
+                    # Re-warm the LLM connection while the greeting plays
+                    _warm = getattr(llm_provider, "warmup", None)
+                    if callable(_warm):
+                        asyncio.get_running_loop().run_in_executor(None, _warm)
                     try:
                         # Send a greeting_started message to the frontend to indicate that the greeting is about to be played
                         await websocket.send_json({"type": "greeting_started"})
@@ -1183,6 +1298,9 @@ def create_router(settings: VoiceSettings, custom_llm_provider=None) -> APIRoute
                 "%s Cleaning up session resources",
                 log_prefix,
             )
+            for t in (lag_task, idle_task, warmup_task):
+                t.cancel()
+            await asyncio.gather(lag_task, idle_task, warmup_task, return_exceptions=True)
             _log_and_reset_barge_in_rms("session_cleanup")
             stt_accepting = False
             session_stopping = True

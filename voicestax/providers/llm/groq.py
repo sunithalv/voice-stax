@@ -14,12 +14,17 @@ from typing import Any
 
 from groq import Groq
 
+import httpx
+
 from voicestax.providers.llm.base import BaseLLMProvider
 from voicestax.utils.exceptions import (
     LLMStreamingError,
     LLMValidationError,
 )
 from voicestax.utils.logger import logger
+
+import hashlib
+_VALIDATED_KEYS: set[str] = set()
 
 
 class GroqLLMProvider(BaseLLMProvider):
@@ -56,6 +61,7 @@ class GroqLLMProvider(BaseLLMProvider):
         "reasoning_effort": "low",    
     }
 
+
     def __init__(
         self,
         api_key: str,
@@ -73,6 +79,8 @@ class GroqLLMProvider(BaseLLMProvider):
             raise LLMValidationError(
                 "Groq API key is required"
             )
+        
+        self._key_id = "groq:" + hashlib.sha256(api_key.encode()).hexdigest()[:16]
         
         self.log_prefix = log_prefix
 
@@ -100,7 +108,12 @@ class GroqLLMProvider(BaseLLMProvider):
         # The client is created once and reused for the provider lifetime.
         # gives the synchronous SDK an explicit timeout rather than relying on its default
         self.client = Groq(api_key=api_key,
-                           timeout=15.0,)
+                           timeout=15.0,
+                           http_client=httpx.Client(
+                            timeout=15.0,
+                            limits=httpx.Limits(keepalive_expiry=60.0),
+                            ),
+                           )
         
 
         logger.debug(
@@ -149,6 +162,10 @@ class GroqLLMProvider(BaseLLMProvider):
         model list. Authentication or network failures are converted
         into LLMValidationError.
         """
+        
+        if self._key_id in _VALIDATED_KEYS:
+            logger.debug("%s [Groq] API key already validated; skipping", self.log_prefix)
+            return True
 
         logger.debug(
             "%s [Groq] Validating API key",
@@ -162,7 +179,7 @@ class GroqLLMProvider(BaseLLMProvider):
                 "%s [Groq] API key validation succeeded",
                 self.log_prefix,
             )
-
+            _VALIDATED_KEYS.add(self._key_id)
             return True
 
         except Exception as exc:
@@ -176,7 +193,18 @@ class GroqLLMProvider(BaseLLMProvider):
             raise LLMValidationError(
                 f"Groq API validation failed: {exc}"
             ) from exc
-
+    
+    def warmup(self) -> None:
+        """Send a 1-token request so the first real turn doesn't pay connection/cold-start cost."""
+        try:
+            self.client.chat.completions.create(
+                model=self.model,
+                messages=[{"role": "user", "content": "hi"}],
+                max_tokens=1,
+            )
+            logger.info("%s [Groq] Warm-up complete", self.log_prefix)
+        except Exception as exc:
+            logger.warning("%s [Groq] Warm-up failed (ignored): %s", self.log_prefix, exc)
     
     def _create_stream(
         self,
@@ -204,7 +232,8 @@ class GroqLLMProvider(BaseLLMProvider):
         if not use_json_mode:
             extra_config.pop("response_format", None)
 
-        params.update(extra_config)
+        params.update({k: v for k, v in extra_config.items() if v is not None})
+        
 
         logger.debug(
             "%s [Groq] Starting chat stream. "
@@ -236,6 +265,18 @@ class GroqLLMProvider(BaseLLMProvider):
                 type(exc).__name__,
                 exc,
             )
+            
+            if "model_not_found" in str(exc):
+                try:
+                    available = [m.id for m in self.client.models.list().data
+                                if not any(s in m.id.lower() for s in ("whisper", "guard", "tts", "orpheus", "safeguard"))]
+                except Exception:
+                    available = []
+                logger.error(
+                    "%s [Groq] Model %r is not available for this API key. Available chat models: %s. "
+                    "Set llm_config={'model': '<one of these>'}.",
+                    self.log_prefix, self.model, available,
+                )
 
             raise LLMStreamingError(
                 f"Groq chat streaming failed: {exc}"

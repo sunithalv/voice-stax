@@ -20,6 +20,7 @@ from voicestax.utils.exceptions import (
     TTSError,
     WebSocketError,
 )
+from voicestax.utils.speech_stream import SpeechSink
 from voicestax.utils.text_processing import detect_local_intent,prepare_text_for_tts
 from voicestax.utils.logger import logger
 
@@ -89,9 +90,19 @@ class VoiceAgent:
             "%s [VoiceAgent] Session-ended flag reset",
             self.session.log_prefix(),
         )
+    
+    async def handle_user_message(self, text: str, websocket: WebSocket) -> None:
+        try:
+            await self._handle_user_message(text, websocket)
+        except Exception:
+            logger.exception("%s [VoiceAgent] Turn failed", self.session.log_prefix())
+            # Only go back to "listening" if no audio is still playing.
+            task = self._tts_task
+            if (task is None or task.done()) and not self.session.cancel_event.is_set():
+                self.session.set_state("listening")
 
     # Handle a single user transcript, including barge-in, local intents, LLM call, and TTS streaming.
-    async def handle_user_message(
+    async def _handle_user_message(
         self,
         text: str,
         websocket: WebSocket,
@@ -123,6 +134,11 @@ class VoiceAgent:
             self.session.log_prefix(),
             text[:100],
         )
+               
+        if self.barge_manager.is_noise_while_speaking(text):
+            logger.info("%s [VoiceAgent] Dropping noise transcript while speaking: %r",
+                        self.session.log_prefix(), text)
+            return
 
         # ---------------------------------------------------------------
         # STEP 1: Handle barge-in before acquiring the processing lock.
@@ -200,151 +216,101 @@ class VoiceAgent:
         # The processing lock protects the LLM turn only.
         # TTS is deliberately executed after releasing this lock.
         # ---------------------------------------------------------------
+        
         intent = "conversation"
         response = self.DEFAULT_ERROR_RESPONSE
         llm_succeeded = False
-        
-        logger.info(
-            "%s [LOCK DEBUG] Waiting for processing lock",
-            self.session.log_prefix(),
-        )
+
+        sink = SpeechSink(asyncio.get_running_loop(), transform=prepare_text_for_tts)
+        speak_task = None
+        timed_out = False 
 
         async with self.session.processing_lock:
-            logger.info(
-                "%s [LOCK DEBUG] Acquired processing lock",
-                self.session.log_prefix(),
-            )
             self.session.set_state("processing")
+            self.session.cancel_event.clear()     # must come BEFORE the speak task starts
 
-            # Clear cancellation from the previous turn before starting
-            # a fresh LLM/TTS response.
-            self.session.cancel_event.clear()
+            speak_task = asyncio.create_task(
+                self.audio_manager.stream_text_from_queue(
+                    websocket,
+                    sink.queue,
+                    self.session,
+                    on_start=lambda: self.session.set_state("speaking"),
+                )
+            )
+            self._tts_task = speak_task           # so _cancel_tts can cancel it
 
             try:
                 result: LLMResponse = await asyncio.wait_for(
                     self.chat_engine.get_intent_and_response(
                         user_text=text,
                         session=self.session,
+                        speech=sink,
                     ),
                     timeout=self.session.settings.llm_timeout_seconds,
                 )
-
-                logger.debug(
-                    "%s [VoiceAgent] LLM result received: intent=%s",
-                    self.session.log_prefix(),
-                    result.intent,
-                )
-
                 intent = result.intent
-                response = result.response
+                response = prepare_text_for_tts(result.response)
                 llm_succeeded = True
-
-                logger.info(
-                    "%s [VoiceAgent] Intent=%s",
-                    self.session.log_prefix(),
-                    intent,
-                )
-                
-                # Prepare the LLM response for speech.
-                response = prepare_text_for_tts(response)
+                logger.info("%s [VoiceAgent] Intent=%s", self.session.log_prefix(), intent)
 
             except asyncio.TimeoutError:
+                timed_out = True   
                 self.session.cancel_event.set()
-                logger.error(
-                    "%s [VoiceAgent] LLM request timed out after %.2f seconds",
-                    self.session.log_prefix(),
-                    self.session.settings.llm_timeout_seconds,
-                )
-
+                logger.error("%s [VoiceAgent] LLM request timed out after %.2f seconds",
+                             self.session.log_prefix(),
+                             self.session.settings.llm_timeout_seconds)
             except Exception as exc:
-                logger.error(
-                    "%s [VoiceAgent] LLM request failed: %s: %s",
-                    self.session.log_prefix(),
-                    type(exc).__name__,
-                    exc,
-                )
+                logger.error("%s [VoiceAgent] LLM request failed: %s: %s",
+                             self.session.log_prefix(), type(exc).__name__, exc)
+            finally:
+                sink.close()                      # safety net; ChatEngine also closes it
 
-        # ---------------------------------------------------------------
-        # STEP 4: Do not continue with TTS if the current turn was
-        # interrupted while the LLM was processing.
-        # ---------------------------------------------------------------
-        if self.session.cancel_event.is_set():
-            logger.info(
-                "%s [VoiceAgent] Skipping TTS because the turn was cancelled",
-                self.session.log_prefix(),
-            )
-            return
-        
-        # Prepare the LLM response for speech and display.
-        response = prepare_text_for_tts(response)
-        
-        # Send the assistant text to the frontend before audio streaming.
-        try:
-            await websocket.send_json(
-                {
+        # Show the reply text now; its audio is already playing.
+        if timed_out or not self.session.cancel_event.is_set():
+            try:
+                await websocket.send_json({
                     "type": "transcript",
                     "speaker": "assistant",
                     "text": response,
-                }
-            )
-        except Exception as exc:
-            raise WebSocketError(
-                f"Failed to send assistant transcript: {exc}"
-            ) from exc
+                })
+            except Exception as exc:
+                raise WebSocketError(f"Failed to send assistant transcript: {exc}") from exc
 
         if not llm_succeeded:
-            logger.warning(
-                "%s [VoiceAgent] Sending fallback response after LLM failure",
-                self.session.log_prefix(),
-            )
+            logger.warning("%s [VoiceAgent] Sending fallback response after LLM failure",
+                           self.session.log_prefix())
 
+        # Now wait for the audio to finish playing.
+        await self._await_speech(websocket, speak_task)
+
+        if timed_out:
+            await asyncio.sleep(0.1)
+            self.session.cancel_event.clear()
+        elif self.session.cancel_event.is_set():
+            logger.info("%s [VoiceAgent] Turn cancelled; nothing more to say",
+                        self.session.log_prefix())
+            return
+            
         # ---------------------------------------------------------------
         # STEP 5: Apply intent-specific behavior.
         # ---------------------------------------------------------------
-        if intent == "end_conversation":
+        already_spoken = sink.pushed
+        if intent in ("end_conversation", "human_handoff"):
             await self._handle_terminal_response(
                 websocket=websocket,
-                intent="end_conversation",
+                intent=intent,
                 response=response,
                 transcript_already_sent=True,
+                speak=not already_spoken,
             )
             return
-
-        if intent == "human_handoff":
-            await self._handle_terminal_response(
-                websocket=websocket,
-                intent="human_handoff",
-                response=response,
-                transcript_already_sent=True,
-            )
-            return
-
-        # ---------------------------------------------------------------
-        # STEP 6: Normal conversational TTS.
-        # ---------------------------------------------------------------
-        self.session.set_state("speaking")
-
-        logger.debug(
-            "%s [VoiceAgent] Starting normal TTS response",
-            self.session.log_prefix(),
-        )
-
-        await self._stream_and_track(
-            websocket=websocket,
-            text=response,
-        )
         
-        logger.debug(
-            "%s [VoiceAgent] TTS streaming returned",
-            self.session.log_prefix(),
-        )
+        # LLM failed or produced nothing speakable
+        if not already_spoken:                    
+            self.session.set_state("speaking")
+            await self._stream_and_track(websocket=websocket, text=response)
 
         self.session.set_state("listening")
-
-        logger.debug(
-            "%s [VoiceAgent] Normal response completed",
-            self.session.log_prefix(),
-        )
     
     # Handle terminal responses such as ending the session or human handoff.
     async def _handle_terminal_response(
@@ -353,6 +319,7 @@ class VoiceAgent:
         intent: str,
         response: str,
         transcript_already_sent: bool = False,
+        speak: bool = True
     ) -> None:
 
         # Local intents have not sent the assistant transcript yet.
@@ -373,18 +340,18 @@ class VoiceAgent:
                 ) from exc
         
         #After response is sent to frontend the state is in assistant speaking mode
-        self.session.set_state("speaking")
+        if speak:  
+            self.session.set_state("speaking")
+            logger.info(
+                "%s [VoiceAgent] Speaking terminal response: intent=%s",
+                self.session.log_prefix(),
+                intent,
+            )
 
-        logger.info(
-            "%s [VoiceAgent] Speaking terminal response: intent=%s",
-            self.session.log_prefix(),
-            intent,
-        )
-
-        await self._stream_and_track(
-            websocket=websocket,
-            text=response,
-        )
+            await self._stream_and_track(
+                websocket=websocket,
+                text=response,
+            )
 
         if intent == "end_conversation":
             try:
@@ -421,6 +388,26 @@ class VoiceAgent:
             )
 
         self._session_ended = True
+    
+    # Handles user inactivity by speaking a short prompt without ending the session.
+    async def speak_idle_prompt(self, websocket: WebSocket, text: str) -> None:
+        """Speak a short 'are you still there?' prompt without ending the session."""
+        if self.session.state != "listening":
+            return
+        async with self.session.processing_lock:
+            if self.session.state != "listening":   # a user turn started meanwhile
+                return
+            self.session.cancel_event.clear()
+            await websocket.send_json({
+                "type": "transcript",
+                "speaker": "assistant",
+                "text": text,
+            })
+            self.session.set_state("speaking")
+        await self._stream_and_track(websocket=websocket, text=text)
+        if self.session.state == "speaking":         # not barged in
+            self.session.set_state("listening")    
+        
     
     # Handles the streaming of TTS audio and tracks the task.
     async def _stream_and_track(
@@ -486,7 +473,31 @@ class VoiceAgent:
                 "%s [VoiceAgent] TTS task finished",
                 self.session.log_prefix(),
             )
-
+    
+    async def _await_speech(self, websocket: WebSocket, speak_task) -> None:
+        """Wait for the streamed answer to finish playing."""
+        if speak_task is None:
+            return
+        try:
+            await speak_task
+        except asyncio.CancelledError:
+            logger.info("%s [VoiceAgent] Speaking task cancelled", self.session.log_prefix())
+            raise
+        except TTSError as exc:
+            logger.error("%s [VoiceAgent] TTS failed: %s", self.session.log_prefix(), exc)
+            try:
+                await websocket.send_json({
+                    "type": "tts_error",
+                    "message": "I'm sorry, I'm having trouble speaking right now. Please try again.",
+                    "response_id": self.session.current_response_id,
+                })
+            except Exception as send_exc:
+                logger.warning("%s [VoiceAgent] Failed to send TTS error event: %s",
+                               self.session.log_prefix(), send_exc)
+        finally:
+            if self._tts_task is speak_task:
+                self._tts_task = None
+       
     # Handles the cancellation of active TTS during barge-in.
     async def _cancel_tts(
         self,

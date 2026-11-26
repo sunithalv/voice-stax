@@ -7,7 +7,7 @@ validation and streaming speech generation through the TTS lifecycle.
 
 from typing import Any
 
-import requests
+import httpx
 from elevenlabs.client import ElevenLabs
 
 from voicestax.providers.tts.base import BaseTTSProvider
@@ -18,6 +18,9 @@ from voicestax.utils.exceptions import (
 )
 from voicestax.utils.logger import logger
 
+import hashlib
+_VALIDATED_KEYS: set[str] = set()
+
 
 class ElevenLabsTTSProvider(BaseTTSProvider):
     """ElevenLabs-based TTS provider."""
@@ -25,9 +28,8 @@ class ElevenLabsTTSProvider(BaseTTSProvider):
     DEFAULTS: dict[str, Any] = {
         # ElevenLabs TTS parameters.
         "voice_id": "EXAVITQu4vr4xnSDxMaL",
-        "model_id": "eleven_turbo_v2_5",
+        "model_id": "eleven_flash_v2_5",
         "output_format": "pcm_24000",
-        "optimize_latency": 3,
     }
 
     def __init__(
@@ -48,6 +50,8 @@ class ElevenLabsTTSProvider(BaseTTSProvider):
             raise TTSValidationError(
                 "ElevenLabs API key is required"
             )
+        
+        self._key_id = "elevenlabs:" + hashlib.sha256(api_key.encode()).hexdigest()[:16]
             
         self.log_prefix = log_prefix
 
@@ -64,7 +68,6 @@ class ElevenLabsTTSProvider(BaseTTSProvider):
         self.voice_id = self.config["voice_id"]
         self.model_id = self.config["model_id"]
         self.output_format = self.config["output_format"]
-        self.optimize_latency = self.config["optimize_latency"]
         
         self.extra_config = {
                     key: value
@@ -72,18 +75,23 @@ class ElevenLabsTTSProvider(BaseTTSProvider):
                     if key not in self.DEFAULTS
                 }
 
-        # Keep the API key only for client initialization.
-        self.client = ElevenLabs(api_key=api_key)
+        # Client initialization.
+        self.client = ElevenLabs(
+            api_key=api_key,
+            httpx_client=httpx.Client(
+                timeout=httpx.Timeout(connect=5.0, read=6.0, write=5.0, pool=5.0),
+                limits=httpx.Limits(keepalive_expiry=30.0),
+            ),
+        )
 
         logger.debug(
             "%s [ElevenLabs] ElevenLabs TTS provider initialized. "
             "voice_id=%s, model_id=%s, output_format=%s, "
-            "optimize_latency=%s, extra_config_keys=%s",
+            "extra_config_keys=%s",
             self.log_prefix,
             self.voice_id,
             self.model_id,
             self.output_format,
-            self.optimize_latency,
             sorted(self.extra_config.keys()),
         )
 
@@ -124,31 +132,17 @@ class ElevenLabsTTSProvider(BaseTTSProvider):
                 "ElevenLabs output_format is required"
             )
 
-        optimize_latency = config.get("optimize_latency")
-
-        if (
-            not isinstance(optimize_latency, int)
-            or isinstance(optimize_latency, bool)
-            or not 0 <= optimize_latency <= 4
-        ):
-            logger.error(
-                "%s [ElevenLabs] Invalid ElevenLabs optimize_latency: %s",
-                self.log_prefix,
-                optimize_latency,
-            )
-            raise TTSValidationError(
-                "ElevenLabs optimize_latency must be "
-                "an integer between 0 and 4"
-            )
+        
 
     def validate_api_key(self) -> bool:
         """Validate the ElevenLabs API key."""
+        
+        if self._key_id in _VALIDATED_KEYS:
+            logger.debug("%s [ElevenLabs] API key already validated; skipping", self.log_prefix)
+            return True
 
         try:
-            logger.debug(
-                "%s [ElevenLabs] Validating API key",
-                self.log_prefix,
-            )
+            logger.debug("%s [ElevenLabs] Validating API key", self.log_prefix)
 
             self.client.voices.get_all()
 
@@ -156,10 +150,10 @@ class ElevenLabsTTSProvider(BaseTTSProvider):
                 "%s [ElevenLabs] API key validation successful",
                 self.log_prefix,
             )
-
+            _VALIDATED_KEYS.add(self._key_id)
             return True
 
-        except requests.exceptions.ConnectionError as e:
+        except (httpx.ConnectError, httpx.TimeoutException) as e:
             logger.error(
                 "%s [ElevenLabs] API connection failed during validation: %s",
                 self.log_prefix,
@@ -178,6 +172,34 @@ class ElevenLabsTTSProvider(BaseTTSProvider):
             raise TTSValidationError(
                 f"ElevenLabs API validation failed: {e}"
             ) from e
+    
+    def warmup(self) -> None:
+        """Synthesize a few characters so the connection and voice/model are warm."""
+        try:
+            for _ in self.client.text_to_speech.convert(
+                text="Hi.",
+                voice_id=self.voice_id,
+                model_id=self.model_id,
+                output_format=self.output_format,
+            ):
+                pass  # consume fully so the connection returns to the pool
+            logger.info("%s [ElevenLabs] Warm-up complete", self.log_prefix)
+        except Exception as exc:
+            logger.warning("%s [ElevenLabs] Warm-up failed (ignored): %s", self.log_prefix, exc)
+    
+    def _iter_with_retry(self, params):
+        for attempt in (1, 2):
+            got_audio = False
+            try:
+                for chunk in self.client.text_to_speech.convert(**params):
+                    got_audio = True
+                    yield chunk
+                return
+            except (httpx.RemoteProtocolError, httpx.ReadTimeout, httpx.ConnectError) as exc:
+                if got_audio or attempt == 2:
+                    raise
+                logger.warning("%s [ElevenLabs] TTS connection error before first audio, "
+                            "retrying once: %s", self.log_prefix, exc)
 
     def stream_tts(self, text: str):
         """Generate TTS audio as a stream.
@@ -202,7 +224,6 @@ class ElevenLabsTTSProvider(BaseTTSProvider):
                 "voice_id": self.voice_id,
                 "model_id": self.model_id,
                 "output_format": self.output_format,
-                "optimize_streaming_latency": self.optimize_latency,
             }
 
             # Pass any additional provider-specific configuration
@@ -215,7 +236,7 @@ class ElevenLabsTTSProvider(BaseTTSProvider):
                 self.log_prefix,
             )
 
-            response = self.client.text_to_speech.convert(**params)
+            response = self._iter_with_retry(params)
 
             logger.debug(
                 "%s [ElevenLabs] text_to_speech.convert() returned response type=%s",
@@ -225,7 +246,7 @@ class ElevenLabsTTSProvider(BaseTTSProvider):
 
             return response
 
-        except requests.exceptions.ConnectionError as e:
+        except (httpx.ConnectError, httpx.TimeoutException) as e:
             logger.error(
                 "%s [ElevenLabs] Connection failed during TTS: %s",
                 self.log_prefix,

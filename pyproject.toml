@@ -25,6 +25,7 @@ dependencies = [
     "langchain-core==1.2.19",
     "langchain-openai==1.1.11",
     "langchain-pinecone==0.2.13",
+    "numpy>=2.4.3",
     "pdfplumber==0.11.4",
     "pinecone-client==6.0.0",
     "pyaudio==0.2.14",

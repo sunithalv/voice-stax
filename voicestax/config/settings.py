@@ -49,7 +49,7 @@ class VoiceSettings(BaseSettings):
     vad_config: Dict[str, Any] = Field(default_factory=dict)
 
     # VoiceStax pipeline configuration
-    vad_silence_threshold_ms: int = 800
+    vad_silence_threshold_ms: int = 550
     vad_max_utterance_ms: int = 20_000
 
     llm_system_prompt: str = Field(
@@ -82,6 +82,8 @@ class VoiceSettings(BaseSettings):
             "great, or thanks are NOT a request to end the conversation; "
             "treat them as conversation and continue with a relevant "
             "next step or question. "
+            "Keep every reply to two or three short sentences, under 250 characters. "
+            "If more detail is needed, give the key point and ask whether the user wants more. "
             "Use end_conversation only when the user explicitly says "
             "goodbye or clearly states they want to stop. "
             "Use human_handoff when a human handoff "
@@ -90,9 +92,7 @@ class VoiceSettings(BaseSettings):
             "VOICE STYLE: "
             "The response string will be sent directly to text-to-speech. "
             "Use natural spoken language, short sentences, and simple "
-            "punctuation. Avoid markdown, lists, emojis, and decorative "
-            "symbols. Normally keep the spoken reply to one or two "
-            "short sentences. "
+            "punctuation. Avoid markdown, lists, emojis, and decorative symbols. "
             "Answer the user's actual request before adding a follow-up."
         ),
         description=(
@@ -102,7 +102,17 @@ class VoiceSettings(BaseSettings):
     )
 
 
-    llm_timeout_seconds: int = 20
+    llm_timeout_seconds: int = 10
+    
+    # Idle handling: speak up when the user stays silent. 0 disables it.
+    idle_timeout_seconds: float = 10.0
+    idle_prompts: list[str] = Field(
+        default_factory=lambda: [
+            "Are you still there?",
+            "I'm still here if you need anything.",
+        ]
+    )
+    idle_goodbye: str = "I haven't heard from you, so I'll end the call for now. Goodbye!"
 
     # Fallbacks used when the LLM does not return the required
     # {"intent", "response"} JSON, whichever provider is used.

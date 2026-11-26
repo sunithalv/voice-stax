@@ -17,6 +17,8 @@ from typing import Any, Callable, Optional
 from urllib.parse import urlencode
 
 import websockets
+import re
+import time
 
 from voicestax.providers.stt.base import BaseSTTProvider
 from voicestax.utils.exceptions import (
@@ -26,6 +28,9 @@ from voicestax.utils.exceptions import (
 )
 from voicestax.utils.logger import logger
 
+import ssl
+_SSL_CONTEXT = ssl.create_default_context()   
+
 
 TranscriptCallback = Callable[[str, bool], None]
 ErrorCallback = Callable[[Exception], None]
@@ -34,51 +39,32 @@ ErrorCallback = Callable[[Exception], None]
 class AssemblyAISTTProvider(BaseSTTProvider):
     """
     AssemblyAI streaming STT provider.
-
     Provider-specific parameters are accepted through **kwargs and passed
     to AssemblyAI as WebSocket query parameters.
-
-    Example:
-
-        AssemblyAISTTProvider(
-            api_key="...",
-            sample_rate=16000,
-            encoding="pcm_s16le",
-            speech_model="u3-rt-pro",
-            format_turns=True,
-            min_turn_silence=400,
-            max_turn_silence=1500,
-            keyterms_prompt=[
-                "VoiceStax",
-                "AssemblyAI",
-                "customer support",
-            ],
-        )
-
-    VoiceStax-internal settings are not sent to AssemblyAI. At present,
-    formatted_transcript_wait_ms is handled internally by VoiceStax.
+    VoiceStax-internal settings are not sent to AssemblyAI. 
     """
 
     ASSEMBLYAI_WS_URL = "wss://streaming.assemblyai.com/v3/ws"
 
+    # AssemblyAI connection parameters.
     DEFAULTS: dict[str, Any] = {
-        # AssemblyAI connection parameters.
-        "sample_rate": 16000,
-        "encoding": "pcm_s16le",
-        "format_turns": True,
-        "end_of_turn_confidence_threshold": 0.6,
-        "min_end_of_turn_silence_when_confident": 300,
-
-        # VoiceStax-internal parameter.
-        # This controls how long VoiceStax waits for a formatted turn
-        # before emitting the unformatted final transcript.
-        "formatted_transcript_wait_ms": 350,
-    }
+    "sample_rate": 16000,
+    "encoding": "pcm_s16le",
+    "speech_model": "assemblyai-stt-3-7-realtime-agent",
+    "mode": "min_latency",
+    # Legacy parameters, no longer sent (None values are skipped in the URL).
+    "end_of_turn_confidence_threshold": None,
+    "min_end_of_turn_silence_when_confident": None,
+    # VoiceStax-internal: how long to hold an unformatted final turn.
+    "formatted_transcript_wait_ms": 350,
+    "final_fallback_timeout_s": 2.0,
+}
 
     # These values are consumed by VoiceStax and must not be included
     # in the AssemblyAI WebSocket query string.
     INTERNAL_CONFIG_KEYS = {
         "formatted_transcript_wait_ms",
+        "final_fallback_timeout_s"
     }
 
     def __init__(self, 
@@ -130,6 +116,15 @@ class AssemblyAISTTProvider(BaseSTTProvider):
         self._is_listening = False
         self.is_streaming = False
         self._muted = False
+        
+        self.final_fallback_timeout_s = self.config["final_fallback_timeout_s"]
+        self._final_seq = 0
+        self._fallback_tasks: set[asyncio.Task] = set()
+        self._dedupe_text = ""
+        self._dedupe_until = 0.0
+        self._last_audio_ts = 0.0
+        self._last_partial_ts = 0.0
+        self._on_transcript = None
 
         # Transcript state.
         self._last_partial = ""
@@ -174,35 +169,22 @@ class AssemblyAISTTProvider(BaseSTTProvider):
                 "AssemblyAI encoding must be a non-empty string"
             )
 
-        confidence = config.get(
-            "end_of_turn_confidence_threshold"
-        )
-
-        if not isinstance(confidence, (int, float)):
-            raise ValueError(
-                "AssemblyAI "
-                "end_of_turn_confidence_threshold must be numeric"
-            )
-
-        if not 0 <= confidence <= 1:
-            raise ValueError(
-                "AssemblyAI "
-                "end_of_turn_confidence_threshold must be between 0 and 1"
-            )
-
-        silence_ms = config.get(
-            "min_end_of_turn_silence_when_confident"
-        )
-
-        if (
-           not isinstance(silence_ms, int) 
-           or isinstance(silence_ms, bool) 
-           or silence_ms < 0
+        confidence = config.get("end_of_turn_confidence_threshold")
+        if confidence is not None and (
+            not isinstance(confidence, (int, float)) or not 0 <= confidence <= 1
         ):
             raise ValueError(
-                "AssemblyAI "
-                "min_end_of_turn_silence_when_confident must be "
-                "a non-negative integer"
+                "AssemblyAI end_of_turn_confidence_threshold must be a number between 0 and 1"
+            )
+
+        silence_ms = config.get("min_end_of_turn_silence_when_confident")
+        if silence_ms is not None and (
+            not isinstance(silence_ms, int)
+            or isinstance(silence_ms, bool)
+            or silence_ms < 0
+        ):
+            raise ValueError(
+                "AssemblyAI min_end_of_turn_silence_when_confident must be a non-negative integer"
             )
 
         formatted_wait_ms = config.get(
@@ -218,6 +200,51 @@ class AssemblyAISTTProvider(BaseSTTProvider):
                 "formatted_transcript_wait_ms must be "
                 "a non-negative integer"
             )
+    
+    @staticmethod
+    def _norm(text: str) -> str:
+        return re.sub(r"[^a-z0-9 ]+", "", text.lower()).strip()
+
+    def _emit_final(self, text: str, on_transcript) -> None:
+        # Drop a real final that arrives after the fallback already delivered it.
+        if time.monotonic() < self._dedupe_until:
+            a, b = self._norm(text), self._norm(self._dedupe_text)
+            if a and b and (a == b or a.startswith(b) or b.startswith(a)):
+                logger.info("%s [AssemblyAI] Dropping late final already delivered "
+                            "via fallback: %s", self.log_prefix, text)
+                self._dedupe_until = 0.0
+                return
+        self._final_seq += 1
+        on_transcript(text, True)
+
+    async def _fallback_after(self, seq: int, on_transcript, timeout: float) -> None:
+        try:
+            t_force = time.monotonic()
+            await asyncio.sleep(timeout)
+            # If the user kept talking after ForceEndpoint, the turn is still open:
+            # keep waiting (up to 8 s total) instead of delivering a stale partial.
+            while self._final_seq == seq and time.monotonic() - t_force < 8.0:
+                recent = max(self._last_audio_ts, self._last_partial_ts)
+                if recent > t_force and time.monotonic() - recent < 1.5:
+                    await asyncio.sleep(0.25)
+                    continue
+                break
+            if self._final_seq != seq:
+                return                       # a real final arrived
+            text = self._last_partial.strip()
+            if not text:
+                logger.info("%s [AssemblyAI] No final after ForceEndpoint and "
+                            "no partial text; nothing to deliver", self.log_prefix)
+                return
+            self._last_partial = ""
+            self._dedupe_text = text
+            self._dedupe_until = time.monotonic() + 8.0
+            self._final_seq += 1
+            logger.warning("%s [AssemblyAI] No final turn after ForceEndpoint; "
+                        "using last partial: %s", self.log_prefix, text)
+            on_transcript(text, True)
+        except asyncio.CancelledError:
+            raise
 
     @property
     def is_ready(self) -> bool:
@@ -329,6 +356,7 @@ class AssemblyAISTTProvider(BaseSTTProvider):
                     ]
 
                     await self._ws.send(chunk)
+                    self._last_audio_ts = time.monotonic()
 
                     logger.debug(
                         "%s [AssemblyAI] Audio chunk sent: "
@@ -402,6 +430,8 @@ class AssemblyAISTTProvider(BaseSTTProvider):
             self._pending_unformatted_task.cancel()
 
         self._pending_unformatted_task = None
+        
+        self._on_transcript = on_transcript
 
         self._stream_task = asyncio.create_task(
             self._run_stream(
@@ -525,6 +555,8 @@ class AssemblyAISTTProvider(BaseSTTProvider):
                 additional_headers=headers,
                 ping_interval=10,
                 ping_timeout=20,
+                compression=None,
+                ssl=_SSL_CONTEXT,
             ) as websocket:
                 self._ws = websocket
                 self.is_streaming = True
@@ -645,6 +677,9 @@ class AssemblyAISTTProvider(BaseSTTProvider):
 
             self._pending_unformatted_task = None
             self._pending_unformatted = ""
+            
+            for t in list(self._fallback_tasks):
+                t.cancel()
 
             logger.info(
                 "%s [AssemblyAI] WebSocket closed and provider reset",
@@ -767,6 +802,7 @@ class AssemblyAISTTProvider(BaseSTTProvider):
             text = data.get("text", data.get("transcript", "")).strip()           
             if text:
                 self._last_partial = text
+                self._last_partial_ts = time.monotonic()
 
                 logger.debug(
                     "%s [AssemblyAI] Partial transcript: %s",
@@ -825,16 +861,16 @@ class AssemblyAISTTProvider(BaseSTTProvider):
         ).strip()
 
         if not transcript:
-            logger.debug(
-                "[AssemblyAI] Turn contained no transcript. "
-                "end_of_turn=%s",
-                is_final,
-            )
+            if is_final:
+                logger.info("%s [AssemblyAI] Empty final Turn received", self.log_prefix)
+            else:
+                logger.debug("[AssemblyAI] Turn contained no transcript. end_of_turn=%s", is_final)
             return
 
         if not is_final:
             # Save the latest recognised text for fallback.
             self._last_partial = transcript
+            self._last_partial_ts = time.monotonic()
 
             logger.debug(
                 "[AssemblyAI] Interim Turn stored: %s",
@@ -890,7 +926,7 @@ class AssemblyAISTTProvider(BaseSTTProvider):
             transcript,
         )
         logger.info("[STT] Final transcript source: handle_formatted_turn")
-        on_transcript(transcript, True)
+        self._emit_final(transcript, on_transcript)
 
     async def _handle_unformatted_turn(
         self,
@@ -948,6 +984,7 @@ class AssemblyAISTTProvider(BaseSTTProvider):
                 return False
 
             try:
+                seq = self._final_seq
                 await self._ws.send(
                     json.dumps({"type": "ForceEndpoint"})
                 )
@@ -956,6 +993,13 @@ class AssemblyAISTTProvider(BaseSTTProvider):
                     "%s [AssemblyAI] ForceEndpoint sent",
                     self.log_prefix,
                 )
+                cb = fallback_callback or self._on_transcript
+                if cb is not None and self.final_fallback_timeout_s > 0:
+                    task = asyncio.create_task(
+                        self._fallback_after(seq, cb, self.final_fallback_timeout_s)
+                    )
+                    self._fallback_tasks.add(task)
+                    task.add_done_callback(self._fallback_tasks.discard)
                 return True
 
             except websockets.exceptions.ConnectionClosed as exc:
@@ -1011,7 +1055,7 @@ class AssemblyAISTTProvider(BaseSTTProvider):
                 transcript,
             )
             logger.info("[STT] Final transcript source: emit_if_no_formatted")
-            on_transcript(transcript, True)
+            self._emit_final(transcript, on_transcript)
 
         except asyncio.CancelledError:
             logger.debug(
