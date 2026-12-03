@@ -157,7 +157,7 @@ class VoiceAgent:
                 "cancelling active TTS",
                 self.session.log_prefix(),
             )
-            await self._cancel_tts(websocket)
+            await self._cancel_tts(websocket, reason="interruption-flag")
             interrupted = True
 
         self.session.was_interrupted = False
@@ -503,6 +503,7 @@ class VoiceAgent:
         self,
         websocket: WebSocket,
         send_stop_audio: bool = True,
+        reason: str = "barge-in",
     ) -> None:
         """
         Cancel active TTS immediately during barge-in.
@@ -513,10 +514,11 @@ class VoiceAgent:
         3. Wait briefly for task cleanup.
         4. Ask the frontend to clear buffered audio.
         """
-
+        
         logger.info(
-            "%s [VoiceAgent] Barge-in detected; cancelling TTS",
+            "%s [VoiceAgent] Cancelling TTS (reason=%s)",
             self.session.log_prefix(),
+            reason,
         )
 
         # Signal cancellation to AudioManager and any other active pipeline

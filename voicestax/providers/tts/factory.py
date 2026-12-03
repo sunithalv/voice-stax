@@ -7,7 +7,7 @@ TTS_PROVIDER_REGISTRY = {
 }
 
 # Factory function to get TTS provider instance
-def get_tts_provider(provider_name: str, api_key: str, **kwargs):
+def get_tts_provider(provider_name: str, api_key: str, validate: bool = True, **kwargs):
     """
     Factory for TTS providers.
     Parameters are optional; if not provided, fallback to settings.
@@ -21,6 +21,7 @@ def get_tts_provider(provider_name: str, api_key: str, **kwargs):
 
     provider = provider_class(api_key=api_key, **kwargs)
 
-    provider.validate_api_key()
+    if validate:
+        provider.validate_api_key()
 
     return provider

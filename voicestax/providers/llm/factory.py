@@ -23,6 +23,7 @@ LLM_PROVIDER_REGISTRY = {
 def get_llm_provider(
     provider_name: str,
     api_key: str,
+    validate: bool = True,
     **kwargs,
 ):
     """
@@ -64,7 +65,7 @@ def get_llm_provider(
 
     # This validates the key/provider configuration according to the
     # implementation of the selected provider.
-    if not provider.validate_api_key():
+    if validate and not provider.validate_api_key():
         raise LLMValidationError(
             "Invalid or missing API key for LLM provider: "
             f"{provider_name}"

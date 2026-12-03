@@ -25,6 +25,13 @@ class _TTSRun:
     spoken_text: list = field(default_factory=list)
     audio_chunks: list = field(default_factory=list)   # mp3 only
 
+@dataclass
+class _Synthesis:
+    """One TTS request that is already running in a worker thread."""
+    text: str
+    queue: asyncio.Queue
+    stop: threading.Event
+    producer: object
 
 class AudioManager:
     """Manages TTS audio generation and streaming over WebSocket."""
@@ -136,17 +143,41 @@ class AudioManager:
         run = self._start_run(session)
         if on_start:    # called when audio is about to start
             on_start()
+
+        # Synthesis runs one chunk ahead of sending: at most 2 requests in
+        # flight (one being sent, one prefetching).
+        slots = asyncio.Semaphore(2)
+        ready: asyncio.Queue = asyncio.Queue()
+        started: list[_Synthesis] = []
+
+        async def _feeder():
+            text = first
+            while text is not None:
+                if text.strip():
+                    await slots.acquire()
+                    synth = self._start_synthesis(text, session)
+                    started.append(synth)
+                    ready.put_nowait(synth)
+                text = await queue.get()
+            ready.put_nowait(None)
+
+        feeder = asyncio.create_task(_feeder())
         try:
             try:
                 await websocket.send_json({"type": "clear_audio"})
             except Exception as e:
                 raise WebSocketError(f"Failed to send clear_audio message: {e}") from e
 
-            text = first
-            while text is not None:
-                if not await self.speak_chunk(websocket, text, session, run):
+            while True:
+                synth = await ready.get()
+                if synth is None:
+                    break
+                try:
+                    ok = await self._send_synthesis(websocket, synth, session, run)
+                finally:
+                    slots.release()
+                if not ok:
                     return                      # cancelled by barge-in
-                text = await queue.get()
 
             await self._send_completion(websocket, session, run)
 
@@ -159,14 +190,15 @@ class AudioManager:
             logger.error("%s [TTS ERROR]: %s", session.log_prefix(), e)
             raise TTSError(f"TTS streaming failed: {e}") from e
         finally:
+            feeder.cancel()
+            for s in started:
+                s.stop.set()                    # stop any prefetched request
+            await asyncio.gather(feeder, return_exceptions=True)
             await self._release(session, run)
 
-    async def speak_chunk(self, websocket, text: str, 
-                          session, run: _TTSRun) -> bool:
-        """Synthesize one chunk and send its audio. Returns False if cancelled."""
-        if not text.strip():
-            return True
-
+    def _start_synthesis(self, text: str, session) -> _Synthesis:
+        """Start synthesizing `text` in a worker thread right away.
+        Audio lands in the returned queue; nothing is sent to the client here."""
         loop = asyncio.get_running_loop()
         chunk_queue: asyncio.Queue = asyncio.Queue()
         stop = threading.Event()
@@ -200,6 +232,23 @@ class AudioManager:
                 loop.call_soon_threadsafe(chunk_queue.put_nowait, None)
 
         producer = loop.run_in_executor(None, _iterate)
+        return _Synthesis(text=text, queue=chunk_queue, stop=stop, producer=producer)
+
+    async def speak_chunk(self, websocket, text: str,
+                          session, run: _TTSRun) -> bool:
+        """Synthesize one chunk and send its audio. Returns False if cancelled."""
+        if not text.strip():
+            return True
+        synth = self._start_synthesis(text, session)
+        return await self._send_synthesis(websocket, synth, session, run)
+
+    async def _send_synthesis(self, websocket, synth: _Synthesis,
+                              session, run: _TTSRun) -> bool:
+        """Send the audio of an already-started synthesis. False if cancelled."""
+        text = synth.text
+        chunk_queue = synth.queue
+        stop = synth.stop
+        producer = synth.producer
 
         pending_item, has_pending = None, False
         remainder = b""        # per chunk: a dangling byte at stream end is dropped

@@ -17,6 +17,7 @@ from voicestax.utils.exceptions import (
     TTSValidationError,
 )
 from voicestax.utils.logger import logger
+from voicestax.utils.http import SSL_CONTEXT
 
 import hashlib
 _VALIDATED_KEYS: set[str] = set()
@@ -81,6 +82,7 @@ class ElevenLabsTTSProvider(BaseTTSProvider):
             httpx_client=httpx.Client(
                 timeout=httpx.Timeout(connect=5.0, read=6.0, write=5.0, pool=5.0),
                 limits=httpx.Limits(keepalive_expiry=30.0),
+                verify=SSL_CONTEXT,
             ),
         )
 

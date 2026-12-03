@@ -9,6 +9,7 @@ import json
 import math
 import struct
 import time
+import re
 import numpy as np
 from collections import deque
 from voicestax.session.voice_session import SessionData
@@ -21,26 +22,28 @@ from voicestax.providers.stt.factory import get_stt_provider
 from voicestax.providers.tts.factory import get_tts_provider
 from voicestax.providers.llm.factory import get_llm_provider
 from voicestax.providers.vad.factory import get_vad_provider
-from voicestax.utils.exceptions import ProviderInitializationError, WebSocketError, WebSocketConnectionError,TTSError, STTConnectionError
+from voicestax.core.provider_validation import ensure_all_valid
+from voicestax.utils.exceptions import ProviderInitializationError, WebSocketError, WebSocketConnectionError,TTSError, STTConnectionError,ConfigurationError
 from voicestax.utils.logger import logger
 
-import sys, threading, traceback
+_UNFINISHED = {"uh", "um", "umm", "uhh", "er", "hmm", "and", "or", "but", "so",
+               "because", "if", "like", "the", "a", "an", "to", "of", "with",
+               "that", "which", "maybe", "actually", "about"}
 
-_loop_heartbeat = time.perf_counter()
-_loop_thread_id = None
+def _looks_unfinished(text: str) -> bool:
+    t = (text or "").strip().lower()
+    if not t:
+        return False
+    if t.endswith((",", "—", "-", "...", "…")):
+        return True
+    if t.endswith((".", "?", "!")):
+        return False
+    words = re.sub(r"[^a-z' ]+", " ", t).split()
+    return bool(words) and words[-1] in _UNFINISHED
 
-def _loop_watchdog():
-    while True:
-        time.sleep(0.05)
-        if _loop_thread_id and time.perf_counter() - _loop_heartbeat > 0.2:
-            frame = sys._current_frames().get(_loop_thread_id)
-            if frame:
-                logger.warning("[LOOP BLOCKED] main-thread stack:\n%s",
-                               "".join(traceback.format_stack(frame)))
-            time.sleep(0.5)
-
-threading.Thread(target=_loop_watchdog, daemon=True).start()
-
+def _looks_cut_off(text: str) -> bool:
+    t = (text or "").strip()
+    return bool(t) and not t.endswith((".", "?", "!", "…", '"', "”"))
 
 # Creates the WebSocket router for the voice chat endpoint.
 def create_router(settings: VoiceSettings, custom_llm_provider=None) -> APIRouter:
@@ -78,29 +81,42 @@ def create_router(settings: VoiceSettings, custom_llm_provider=None) -> APIRoute
         stt_accepting = False
 
         try:
+            settings.validate_providers()
+            t0 = time.perf_counter()
             # Initialize providers based on settings
             stt_provider = get_stt_provider(
                 provider_name=settings.stt_provider,
                 api_key=settings.get_api_key("stt"),
+                validate=False,
                 log_prefix=log_prefix,
                 **settings.stt_config
             )
+            logger.info("[STARTUP] STT construction: %.0f ms",
+            (time.perf_counter() - t0) * 1000)
             logger.info("%s STT initialized", log_prefix)
 
+            t0 = time.perf_counter()
             llm_provider = custom_llm_provider or get_llm_provider(
                 provider_name=settings.llm_provider,
                 api_key=settings.get_api_key("llm"),
+                validate=False,
                 log_prefix=log_prefix,
                 **settings.llm_config,
             )
+            logger.info("[STARTUP] LLM construction: %.0f ms",
+            (time.perf_counter() - t0) * 1000)
             logger.info("%s LLM initialized", log_prefix)
             
+            t0 = time.perf_counter()
             tts_provider = get_tts_provider(
                 provider_name=settings.tts_provider,
                 api_key=settings.get_api_key("tts"),
+                validate=False,
                 log_prefix=log_prefix,
                 **settings.tts_config,
             )
+            logger.info("[STARTUP] TTS construction: %.0f ms",
+            (time.perf_counter() - t0) * 1000)
             logger.info("%s TTS initialized", log_prefix)
  
             # Add the providers to the session for later use
@@ -121,13 +137,25 @@ def create_router(settings: VoiceSettings, custom_llm_provider=None) -> APIRoute
                 loop = asyncio.get_running_loop()
                 tasks = []
                 for p in (llm_provider, tts_provider):
-                    fn = getattr(p, "warmup", None)   # custom providers (e.g. your RAG one) may not have it
+                    fn = getattr(p, "warmup", None)   # custom providers may not have it
                     if callable(fn):
                         tasks.append(loop.run_in_executor(None, fn))
-                if tasks:
-                    await asyncio.gather(*tasks, return_exceptions=True)
+                await asyncio.gather(*tasks, return_exceptions=True)
 
             warmup_task = asyncio.create_task(_warm_providers())
+            
+            def _start_validation() -> asyncio.Task:
+                items = [
+                    (stt_provider, "STT", settings.get_api_key("stt")),
+                    (tts_provider, "TTS", settings.get_api_key("tts")),
+                ]
+                if custom_llm_provider is None:
+                    items.insert(0, (llm_provider, "LLM", settings.get_api_key("llm")))
+                t = asyncio.create_task(ensure_all_valid(items))
+                t.add_done_callback(lambda f: f.cancelled() or f.exception())
+                return t
+
+            validation_task = _start_validation()
 
             # Initialize the voice agent with the session, audio manager, and chat engine
             agent = VoiceAgent(
@@ -189,6 +217,14 @@ def create_router(settings: VoiceSettings, custom_llm_provider=None) -> APIRoute
 
         except Exception as e:
             logger.error(f"❌ Initialization error: {e}")
+            user_msg = (str(e) if isinstance(e, ConfigurationError)
+                        else "Failed to initialize providers")
+            try:
+                await websocket.send_json({"type": "provider_error", "retryable": False,
+                                           "message": user_msg})
+                await websocket.close(code=1011)
+            except Exception:
+                pass
             raise ProviderInitializationError(f"Failed to initialize providers: {e}") from e
 
         # Helper functions for sending messages to the frontend and handling transcripts/errors
@@ -227,6 +263,9 @@ def create_router(settings: VoiceSettings, custom_llm_provider=None) -> APIRoute
         transcript_tasks: set[asyncio.Task] = set()
         reconnect_tasks: set[asyncio.Task] = set() 
         transcript_processing_lock = asyncio.Lock() 
+        held_prefix = ""              # a final that looks cut off, waiting for its continuation
+        held_flush_task = None
+        last_speech_start_time = 0.0
               
         async def _process_final_transcript(
             text: str,
@@ -234,11 +273,30 @@ def create_router(settings: VoiceSettings, custom_llm_provider=None) -> APIRoute
             stt_final_time: float,
         ) -> None:
             """Process final transcripts sequentially."""
-
+            nonlocal held_prefix
             async with transcript_processing_lock:
+                if held_prefix:
+                    text = f"{held_prefix} {text}".strip()
+                    held_prefix = ""
+
+                # No sentence-ending punctuation usually means the turn was cut off
+                # mid-sentence. If the user starts speaking again, hold and merge.
+                if _looks_cut_off(text):
+                    reference = speech_end_time or (stt_final_time - 1.0)
+                    if last_speech_start_time <= reference:
+                        await asyncio.sleep(getattr(settings, "cut_off_hold_ms", 500) / 1000)
+                    if last_speech_start_time > reference:
+                        held_prefix = text
+                        logger.info(
+                            "%s [STT] Final looks cut off and speech resumed; "
+                            "holding to merge with the next final: %r",
+                            log_prefix, text,
+                        )
+                        _schedule_held_flush()
+                        return
+
                 try:
                     await send_transcription(text)
-
                 except Exception:
                     logger.exception(
                         "%s Failed to send user transcription",
@@ -250,6 +308,34 @@ def create_router(settings: VoiceSettings, custom_llm_provider=None) -> APIRoute
                     speech_end_time,
                     stt_final_time,
                 )
+
+        def _schedule_held_flush() -> None:
+            nonlocal held_flush_task
+            if held_flush_task is not None and not held_flush_task.done():
+                held_flush_task.cancel()
+            held_flush_task = asyncio.create_task(_flush_held())
+            transcript_tasks.add(held_flush_task)
+            held_flush_task.add_done_callback(transcript_tasks.discard)
+
+        async def _flush_held() -> None:
+            """If no continuation final arrives after the user goes quiet, process the held text."""
+            nonlocal held_prefix
+            while held_prefix:
+                await asyncio.sleep(0.25)
+                if time.time() - session.last_activity_time < 1.0:
+                    continue
+                async with transcript_processing_lock:
+                    text, held_prefix = held_prefix, ""
+                    if not text:
+                        return
+                    logger.info("%s [STT] No continuation arrived; processing held text: %r",
+                                log_prefix, text)
+                    try:
+                        await send_transcription(text)
+                    except Exception:
+                        logger.exception("%s Failed to send user transcription", log_prefix)
+                    await _handle_message(text, 0.0, time.perf_counter())
+                return
 
         # Events from local VAD and AssemblyAI can arrive in either order.
         # Pair them in FIFO order before processing a final transcript.
@@ -279,7 +365,9 @@ def create_router(settings: VoiceSettings, custom_llm_provider=None) -> APIRoute
                     pending_speech_end_times.popleft()
                     speech_end_time = 0.0                     # STT latency not meaningful
                 else:
-                    break  # wait for the VAD end time (or the next final)
+                    # AssemblyAI endpointed before the local VAD ended. Don't wait
+                    # for the VAD; process now. STT latency isn't measurable here.
+                    speech_end_time = 0.0
 
                 pending_final_transcripts.popleft()
                 if speech_end_time:
@@ -472,6 +560,7 @@ def create_router(settings: VoiceSettings, custom_llm_provider=None) -> APIRoute
         # frames to STT in batches, handle speech state transitions and
         # barge-in, and finalize the STT turn when the utterance ends.
         barge_in_speech_frames = 0
+        endpoint_owed = False   # a ForceEndpoint was cancelled and must still be issued
         # Speech frames seen since the last ForceEndpoint. Short bursts
         # (coughs, clicks, speaker echo) should not finalize the STT turn,
         # otherwise real sentences get chopped into fragments like "Oh."
@@ -568,9 +657,42 @@ def create_router(settings: VoiceSettings, custom_llm_provider=None) -> APIRoute
             stats["max"] = frame_rms if stats["max"] is None else max(stats["max"], frame_rms)
 
         # Strong references so background endpoint tasks aren't garbage-collected.
-        endpoint_tasks: set[asyncio.Task] = set()       
-       
+        endpoint_tasks: set[asyncio.Task] = set()
+        # Only tasks still inside this grace period can be cancelled when
+        # VAD confirms that the user has resumed speaking.
+        pending_endpoint_tasks: dict[float, asyncio.Task] = {}
+        ENDPOINT_GRACE_PERIOD_SECONDS = 0.05
+
         async def _force_end_turn(speech_end_time: float) -> None:
+            hold = ENDPOINT_GRACE_PERIOD_SECONDS
+            try:
+                # If the last words sound unfinished, wait longer before ending the
+                # turn. A new speech_started event cancels this task.
+                partial = getattr(session.stt_provider, "last_partial", "")
+                if _looks_unfinished(partial):
+                    hold = getattr(settings, "incomplete_turn_hold_ms", 900) / 1000
+                    logger.info(
+                        "%s [STT] Last words sound unfinished; holding ForceEndpoint %.0f ms: %r",
+                        log_prefix, hold * 1000, partial[-60:],
+                    )
+                await asyncio.sleep(hold)
+            except asyncio.CancelledError:
+                try:
+                    pending_speech_end_times.remove(speech_end_time)
+                except ValueError:
+                    pass
+                pending_endpoint_tasks.pop(speech_end_time, None)
+                logger.info(
+                    "%s [STT] Pending ForceEndpoint cancelled before provider call "
+                    "during %.0f ms grace period",
+                    log_prefix,
+                    hold * 1000,
+                )
+                raise
+
+            # From this point onward the provider call is about to begin;
+            # cancelling the local task cannot undo a ForceEndpoint already sent.
+            pending_endpoint_tasks.pop(speech_end_time, None)
             force_endpoint_start = time.perf_counter()
             
             logger.info(
@@ -661,6 +783,8 @@ def create_router(settings: VoiceSettings, custom_llm_provider=None) -> APIRoute
             nonlocal barge_in_speech_frames
             nonlocal endpoint_speech_frames
             nonlocal barge_in_confirmed
+            nonlocal last_speech_start_time
+            nonlocal endpoint_owed
             nonlocal barge_in_rms_response_key
             nonlocal endpoint_rms_stats
             try:
@@ -745,8 +869,25 @@ def create_router(settings: VoiceSettings, custom_llm_provider=None) -> APIRoute
                             stt_send_buffer.clear()
                     # Speech-start event: log the transition.
                     if "speech_started" in events:
-                        # A new utterance began; drop the previous end time so
-                        # latency metrics are never measured from a stale one.
+                        last_speech_start_time = time.perf_counter()
+                        # A new utterance began during the endpoint grace period.
+                        # Cancel only endpoint tasks that have not called the
+                        # STT provider yet; an already-sent ForceEndpoint cannot
+                        # be undone locally.
+                        for endpoint_time, endpoint_task in list(
+                            pending_endpoint_tasks.items()
+                        ):
+                            if not endpoint_task.done():
+                                logger.info(
+                                    "%s [STT] Speech resumed; cancelling pending "
+                                    "ForceEndpoint before provider call",
+                                    log_prefix,
+                                )
+                                endpoint_task.cancel()
+                                endpoint_owed = True
+
+                        # Drop the previous end time so latency metrics are not
+                        # measured from a stale endpoint.
                         session.speech_end_time = 0.0
                         logger.info(
                             "%s [VAD] Speech started state=%s",
@@ -882,7 +1023,8 @@ def create_router(settings: VoiceSettings, custom_llm_provider=None) -> APIRoute
                         # Reset only after the utterance has ended.
                         barge_in_confirmed = False
 
-                        if speech_frames_in_turn < MIN_ENDPOINT_SPEECH_FRAMES:
+                        if (speech_frames_in_turn < MIN_ENDPOINT_SPEECH_FRAMES
+                            and not endpoint_owed) :
                             logger.debug(
                                 "%s [VAD] Speech too short for ForceEndpoint: %d frames",
                                 log_prefix,
@@ -943,7 +1085,9 @@ def create_router(settings: VoiceSettings, custom_llm_provider=None) -> APIRoute
                         task = asyncio.create_task(
                             _force_end_turn(speech_end_time)
                         )
+                        endpoint_owed = False
                         endpoint_tasks.add(task)
+                        pending_endpoint_tasks[speech_end_time] = task
                         task.add_done_callback(endpoint_tasks.discard)
                     
             except Exception as e:
@@ -959,23 +1103,7 @@ def create_router(settings: VoiceSettings, custom_llm_provider=None) -> APIRoute
                     task = asyncio.create_task(_reconnect_stt())
                     reconnect_tasks.add(task)
                     task.add_done_callback(reconnect_tasks.discard)
-                    
-        async def _loop_lag_monitor():
-            global _loop_heartbeat, _loop_thread_id
-            _loop_thread_id = threading.get_ident()
-            interval = 0.05
-            try:
-                while True:
-                    t = time.perf_counter()
-                    await asyncio.sleep(interval)
-                    _loop_heartbeat = time.perf_counter()
-                    lag = (_loop_heartbeat - t - interval) * 1000
-                    if lag > 100:
-                        logger.warning("%s [LOOP LAG] event loop blocked ~%.0f ms", log_prefix, lag)
-            finally:
-                _loop_thread_id = None   # stops the watchdog when the session ends
-
-        lag_task = asyncio.create_task(_loop_lag_monitor())
+        
         
         # Idle watchdog: if the user stops speaking for a while, prompt them to continue or end session.
         async def _idle_watchdog():
@@ -1052,6 +1180,19 @@ def create_router(settings: VoiceSettings, custom_llm_provider=None) -> APIRoute
                     continue
                 # User clicks start.Prevents the user from starting the session twice.
                 if data.get("type") == "start" and not conversation_started:
+                    if not validation_task.done():
+                        await websocket.send_json({"type": "validating_providers"})
+                    try:
+                        await validation_task
+                    except Exception as e:
+                        logger.error("%s Provider validation failed: %s", log_prefix, e)
+                        await websocket.send_json({
+                            "type": "provider_error",
+                            "retryable": True,
+                            "message": getattr(e, "user_message", "Provider check failed"),
+                        })
+                        validation_task = _start_validation()   # next Start retries
+                        continue                    
                     conversation_started = True
                     # Re-warm the LLM connection while the greeting plays
                     _warm = getattr(llm_provider, "warmup", None)
@@ -1134,11 +1275,25 @@ def create_router(settings: VoiceSettings, custom_llm_provider=None) -> APIRoute
                             break
                     if not session.stt_provider.is_ready:
                         logger.error(
-                            "%s [Router] STT connection failed. "
-                            "Ending session startup.",
+                            "%s [Router] STT connection failed.",
                             log_prefix,
                         )
-                        break
+                        conversation_started = False
+                        early_audio_buffer.clear()
+                        try:
+                            await _stop_stt_and_wait()
+                        except Exception:
+                            pass
+                        await websocket.send_json({
+                            "type": "provider_error",
+                            "retryable": True,
+                            "message": "Could not connect to the speech-to-text service",
+                        })
+                        vad_manager.reset()
+                        vad_buffer.clear()
+                        stt_send_buffer.clear()
+                        session.reset_session()
+                        continue
                     # Previously stored user audio before the STT provider became ready
                     if early_audio_buffer:
                         logger.info(
@@ -1220,6 +1375,7 @@ def create_router(settings: VoiceSettings, custom_llm_provider=None) -> APIRoute
                         await agent._cancel_tts(
                             websocket,
                             send_stop_audio=True,
+                            reason="session_stopped"
                         )
                     except Exception:
                         logger.exception(
@@ -1249,6 +1405,8 @@ def create_router(settings: VoiceSettings, custom_llm_provider=None) -> APIRoute
                     barge_in_speech_frames = 0
                     endpoint_speech_frames = 0
                     barge_in_confirmed = False
+                    endpoint_owed = False
+                    held_prefix = ""
 
                     # Reset session only after outstanding processing has stopped.
                     session.reset_session()
@@ -1298,13 +1456,15 @@ def create_router(settings: VoiceSettings, custom_llm_provider=None) -> APIRoute
                 "%s Cleaning up session resources",
                 log_prefix,
             )
-            for t in (lag_task, idle_task, warmup_task):
+            for t in (idle_task, warmup_task, validation_task):
                 t.cancel()
-            await asyncio.gather(lag_task, idle_task, warmup_task, return_exceptions=True)
+            await asyncio.gather(idle_task, warmup_task, validation_task,
+                                 return_exceptions=True)
             _log_and_reset_barge_in_rms("session_cleanup")
             stt_accepting = False
             session_stopping = True
             conversation_started = False
+            held_prefix = ""
             
             # Cancel outstanding transcript/LLM/TTS processing tasks.
             for task in transcript_tasks:
@@ -1323,6 +1483,7 @@ def create_router(settings: VoiceSettings, custom_llm_provider=None) -> APIRoute
                 await agent._cancel_tts(
                     websocket,
                     send_stop_audio=False,
+                    reason="disconnect",
                 )
             except Exception:
                 logger.exception(

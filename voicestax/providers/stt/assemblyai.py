@@ -28,9 +28,7 @@ from voicestax.utils.exceptions import (
 )
 from voicestax.utils.logger import logger
 
-import ssl
-_SSL_CONTEXT = ssl.create_default_context()   
-
+from voicestax.utils.http import SSL_CONTEXT 
 
 TranscriptCallback = Callable[[str, bool], None]
 ErrorCallback = Callable[[Exception], None]
@@ -84,7 +82,7 @@ class AssemblyAISTTProvider(BaseSTTProvider):
                 "AssemblyAI API key is required"
             )
 
-        self.api_key = api_key
+        self.api_key = api_key.strip()
         self.log_prefix = log_prefix
 
         # Provider defaults can be overridden by values supplied through
@@ -209,7 +207,13 @@ class AssemblyAISTTProvider(BaseSTTProvider):
         # Drop a real final that arrives after the fallback already delivered it.
         if time.monotonic() < self._dedupe_until:
             a, b = self._norm(text), self._norm(self._dedupe_text)
-            if a and b and (a == b or a.startswith(b) or b.startswith(a)):
+            aw, bw = a.split(), b.split()
+            common = 0
+            for x, y in zip(aw, bw):
+                if x != y:
+                    break
+                common += 1
+            if aw and bw and common >= 0.7 * min(len(aw), len(bw)) and len(aw) <= len(bw) + 3:
                 logger.info("%s [AssemblyAI] Dropping late final already delivered "
                             "via fallback: %s", self.log_prefix, text)
                 self._dedupe_until = 0.0
@@ -222,8 +226,8 @@ class AssemblyAISTTProvider(BaseSTTProvider):
             t_force = time.monotonic()
             await asyncio.sleep(timeout)
             # If the user kept talking after ForceEndpoint, the turn is still open:
-            # keep waiting (up to 8 s total) instead of delivering a stale partial.
-            while self._final_seq == seq and time.monotonic() - t_force < 8.0:
+            # keep waiting (up to 30s total) instead of delivering a stale partial.
+            while self._final_seq == seq and time.monotonic() - t_force < 30.0:
                 recent = max(self._last_audio_ts, self._last_partial_ts)
                 if recent > t_force and time.monotonic() - recent < 1.5:
                     await asyncio.sleep(0.25)
@@ -238,7 +242,7 @@ class AssemblyAISTTProvider(BaseSTTProvider):
                 return
             self._last_partial = ""
             self._dedupe_text = text
-            self._dedupe_until = time.monotonic() + 8.0
+            self._dedupe_until = time.monotonic() + 5.0
             self._final_seq += 1
             logger.warning("%s [AssemblyAI] No final turn after ForceEndpoint; "
                         "using last partial: %s", self.log_prefix, text)
@@ -255,14 +259,27 @@ class AssemblyAISTTProvider(BaseSTTProvider):
     def is_muted(self) -> bool:
         return self._muted
 
+    @property
+    def last_partial(self) -> str:
+        return self._last_partial
+    
     def validate_api_key(self) -> bool:
-        """
-        Validate that an API key was supplied.
-
-        This checks local configuration only. Actual authentication is
-        ultimately validated by AssemblyAI when the WebSocket connects.
-        """
-        return bool(self.api_key)
+        import httpx
+        try:
+            r = httpx.post(
+                "https://token.assemblyai.com/v1/token",
+                headers={"authorization": self.api_key, "content-type": "application/json"},
+                json={"product": "streaming", "expires_in_seconds": 1},
+                timeout=8.0,
+                verify=SSL_CONTEXT,
+            )
+        except httpx.HTTPError as e:
+            raise RuntimeError(f"could not reach AssemblyAI: {e}") from e
+        if r.status_code in (401, 403,404):
+            return False
+        if r.status_code >= 400:
+            raise RuntimeError(f"AssemblyAI returned HTTP {r.status_code}")
+        return True
 
     def is_listening(self) -> bool:
         """Return whether the provider is currently listening."""
@@ -556,7 +573,7 @@ class AssemblyAISTTProvider(BaseSTTProvider):
                 ping_interval=10,
                 ping_timeout=20,
                 compression=None,
-                ssl=_SSL_CONTEXT,
+                ssl=SSL_CONTEXT,
             ) as websocket:
                 self._ws = websocket
                 self.is_streaming = True

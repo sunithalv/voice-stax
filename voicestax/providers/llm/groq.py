@@ -22,6 +22,7 @@ from voicestax.utils.exceptions import (
     LLMValidationError,
 )
 from voicestax.utils.logger import logger
+from voicestax.utils.http import SSL_CONTEXT
 
 import hashlib
 _VALIDATED_KEYS: set[str] = set()
@@ -108,14 +109,14 @@ class GroqLLMProvider(BaseLLMProvider):
         # The client is created once and reused for the provider lifetime.
         # gives the synchronous SDK an explicit timeout rather than relying on its default
         self.client = Groq(api_key=api_key,
-                           timeout=15.0,
-                           http_client=httpx.Client(
-                            timeout=15.0,
-                            limits=httpx.Limits(keepalive_expiry=60.0),
-                            ),
-                           )
-        
-
+                        timeout=15.0,
+                        http_client=httpx.Client(
+                        timeout=15.0,
+                        limits=httpx.Limits(keepalive_expiry=60.0),
+                        verify=SSL_CONTEXT,
+                        ),
+                        )
+                         
         logger.debug(
             "%s [Groq] Provider initialized. "
             "model=%s, max_tokens=%s, extra_config_keys=%s",

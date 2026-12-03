@@ -159,6 +159,7 @@ const downloadBtn = document.getElementById("download");
 
 let systemReady = false;
 let sessionActive = false;
+let fatalProviderError = false;
 
 function updateButtons() {
     const connected =
@@ -675,9 +676,36 @@ function connect() {
                 return;
             }
 
+                        if (msg.type === "validating_providers") {
+                setConnectionStatus("connecting", "Validating providers...");
+                return;
+            }
+
+            if (msg.type === "provider_error") {
+                console.error("Provider validation failed:", msg.message);
+                addMsg("ai", `Provider check failed: ${msg.message}`);
+
+                stopMic();
+                listeningReady = false;
+                bufferingAudio = false;
+                pendingAudioFrames = [];
+
+                sessionActive = false;      // re-enables Start = retry
+                updateButtons();
+                if (!msg.retryable) fatalProviderError = true;
+
+                setConnectionStatus(
+                    "disconnected",
+                    msg.retryable
+                        ? "Provider check failed - click Start to retry"
+                        : "Provider check failed"
+                );
+                return;
+            }
+
             if (msg.type === "greeting_started") {
 
-                statusEl.textContent = "Assistant speaking...";
+                setConnectionStatus("connected", "Assistant speaking...");
 
                 return;
             }
@@ -744,10 +772,9 @@ function connect() {
 
         ws.onclose = () => {
 
-            setConnectionStatus(
-                "disconnected",
-                "Disconnected"
-            );
+            if (!fatalProviderError) {
+                setConnectionStatus("disconnected", "Disconnected");
+            }
 
             systemReady = false;
             sessionActive = false;
@@ -772,6 +799,7 @@ startBtn.onclick = async () => {
 
     sessionActive = true;
     updateButtons();
+    setConnectionStatus("connecting", "Starting...");
 
     listeningReady = false;
     bufferingAudio = false;

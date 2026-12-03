@@ -6,6 +6,7 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 from pydantic import Field, field_validator
 from typing import Any, Dict, Optional
 from voicestax.utils.exceptions import ConfigurationError
+import logging
 
 SUPPORTED_LANGUAGES = {"en", "hi", "ml"}
 
@@ -24,6 +25,10 @@ class VoiceSettings(BaseSettings):
     # VoiceStax application configuration
     log_level: str = "INFO"
     enable_metrics: bool = True
+    
+    # True: refuse to start the app if provider configuration is invalid.
+    # False (default): log an error and let voice sessions report it.
+    strict_startup: bool = False
 
     # First message configuration
     first_speaker: str = "assistant"
@@ -113,6 +118,9 @@ class VoiceSettings(BaseSettings):
         ]
     )
     idle_goodbye: str = "I haven't heard from you, so I'll end the call for now. Goodbye!"
+    
+    incomplete_turn_hold_ms: int = 900
+    cut_off_hold_ms: int = 500
 
     # Fallbacks used when the LLM does not return the required
     # {"intent", "response"} JSON, whichever provider is used.
@@ -192,13 +200,17 @@ class VoiceSettings(BaseSettings):
         return v.strip() if isinstance(v, str) else v
 
 
-
-# Returns a VoiceSettings instance, either from the override or from defaults
+# Helper function to get settings, optionally overriding with a provided VoiceSettings instance.
 def get_settings(override: Optional[VoiceSettings] = None) -> VoiceSettings:
-    #If no override is provided, create a new VoiceSettings instance 
-    settings= override or VoiceSettings()
-    # Validate the settings to ensure all required API keys are present
-    settings.validate_providers()  
+    settings = override or VoiceSettings()
+    try:
+        settings.validate_providers()
+    except ConfigurationError as e:
+        if settings.strict_startup:
+            raise
+        logging.getLogger("voicestax").error(
+            "Voice configuration problem (voice sessions will fail until fixed): %s", e
+        )
     return settings
 
 
