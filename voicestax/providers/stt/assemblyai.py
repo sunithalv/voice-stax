@@ -809,6 +809,10 @@ class AssemblyAISTTProvider(BaseSTTProvider):
             return
         
         if message_type == "SpeechStarted":
+            # A new speech turn has started; discard partial text
+            # retained from the previous turn.
+            self._last_partial = ""
+            self._last_partial_ts = 0.0
             logger.debug(
                 "%s [AssemblyAI] Speech detected",
                 self.log_prefix,

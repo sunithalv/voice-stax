@@ -1264,6 +1264,13 @@ def create_router(settings: VoiceSettings, custom_llm_provider=None) -> APIRoute
                     # Wait for STT provider to be ready before accepting audio
                     wait_attempts = 0
                     while not session.stt_provider.is_ready:
+                        stream_task = getattr(session.stt_provider, "_stream_task", None)
+                        if stream_task is not None and stream_task.done():
+                            logger.error(
+                                "%s STT stream ended before becoming ready",
+                                log_prefix,
+                            )
+                            break
                         await asyncio.sleep(0.05)
                         wait_attempts += 1
                         # Timeout protection .05 * 300 = 15 secs

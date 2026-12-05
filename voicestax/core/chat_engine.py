@@ -529,6 +529,16 @@ class ChatEngine:
                 and not session.cancel_event.is_set()
             ):
                 logger.warning(
+                    "%s [LLM] Groq error details: code=%s, status=%s, "
+                    "failed_generation_length=%d",
+                    session.log_prefix(),
+                    error_code,
+                    getattr(exc, "status_code", None),
+                    len(failed_generation)
+                        if isinstance(failed_generation, str)
+                        else 0,
+                )
+                logger.warning(
                     "%s [LLM] Groq JSON validation failed "
                     "with empty generation. Retrying once "
                     "without strict JSON mode.",
