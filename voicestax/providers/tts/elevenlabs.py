@@ -9,10 +9,12 @@ from typing import Any
 
 import httpx
 from elevenlabs.client import ElevenLabs
+from elevenlabs.core.api_error import ApiError
 
 from voicestax.providers.tts.base import BaseTTSProvider
 from voicestax.utils.exceptions import (
     TTSConnectionError,
+    TTSPermanentError,
     TTSStreamingError,
     TTSValidationError,
 )
@@ -21,6 +23,47 @@ from voicestax.utils.http import SSL_CONTEXT
 
 import hashlib
 _VALIDATED_KEYS: set[str] = set()
+
+# HTTP statuses that fail the same way on every retry: invalid key or quota
+# used up (401), payment required (402), forbidden (403), unknown voice or
+# model (404), invalid parameters (422). 429 and 5xx are temporary.
+_PERMANENT_HTTP_STATUS = {401, 402, 403, 404, 422}
+
+# ElevenLabs reason codes that mean the session's settings or account are
+# unusable, whatever the HTTP status. An unknown voice_id, for example, comes
+# back as HTTP 400 "invalid_uid". Other 400s (e.g. a text-length limit) depend
+# on the text of one turn and stay temporary.
+_PERMANENT_REASONS = {
+    "quota_exceeded",
+    "invalid_api_key",
+    "payment_required",
+    "detected_unusual_activity",
+    "missing_permissions",
+    "voice_not_found",
+    "model_not_found",
+    "invalid_uid",
+}
+
+
+def _error_detail(exc: ApiError) -> tuple[str | None, str]:
+    """Return (status code, message) from an ElevenLabs error body.
+
+    ElevenLabs errors look like {"detail": {"status": "quota_exceeded",
+    "message": "..."}}; other bodies are returned as text.
+    """
+    body = exc.body
+    detail = body.get("detail") if isinstance(body, dict) else None
+    if isinstance(detail, dict):
+        return detail.get("status"), str(detail.get("message", ""))[:200]
+    return None, (str(body)[:200] if body else "")
+
+
+def _permanent_reason(exc: ApiError) -> str | None:
+    """Reason code if this error will not go away by retrying, else None."""
+    status, _ = _error_detail(exc)
+    if exc.status_code in _PERMANENT_HTTP_STATUS or status in _PERMANENT_REASONS:
+        return status or f"http_{exc.status_code}"
+    return None
 
 
 class ElevenLabsTTSProvider(BaseTTSProvider):
@@ -202,6 +245,17 @@ class ElevenLabsTTSProvider(BaseTTSProvider):
                     raise
                 logger.warning("%s [ElevenLabs] TTS connection error before first audio, "
                             "retrying once: %s", self.log_prefix, exc)
+            except ApiError as exc:
+                status, message = _error_detail(exc)
+                reason = _permanent_reason(exc)
+                if reason is not None:
+                    logger.error("%s [ElevenLabs] Permanent TTS failure: HTTP %s reason=%s: %s",
+                                 self.log_prefix, exc.status_code, reason, message)
+                    raise TTSPermanentError(reason, message) from exc
+                raise TTSStreamingError(
+                    f"ElevenLabs returned HTTP {exc.status_code} "
+                    f"({status or 'error'}): {message}"
+                ) from exc
 
     def stream_tts(self, text: str):
         """Generate TTS audio as a stream.

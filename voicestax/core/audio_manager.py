@@ -284,7 +284,11 @@ class AudioManager:
                     chunk = bytes(combined)
 
                 if isinstance(chunk, Exception):
-                    raise TTSError(f"TTS provider failed: {chunk}")
+                    # Keep the provider's error type (e.g. TTSPermanentError)
+                    # so the agent can tell permanent from temporary failures.
+                    if isinstance(chunk, TTSError):
+                        raise chunk
+                    raise TTSError(f"TTS provider failed: {chunk}") from chunk
                 if chunk is None:
                     break
 

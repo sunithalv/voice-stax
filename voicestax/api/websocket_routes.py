@@ -26,7 +26,7 @@ from voicestax.core.provider_validation import ensure_all_valid
 from voicestax.utils.echo_filter import (
     user_words, words_of, strip_echo_prefix, is_interrupt_only, INTERRUPT_WORDS, FILLERS,
 )
-from voicestax.utils.exceptions import ProviderInitializationError, WebSocketError, WebSocketConnectionError,TTSError, STTConnectionError,ConfigurationError
+from voicestax.utils.exceptions import ProviderInitializationError, ProviderPermanentError, WebSocketError, WebSocketConnectionError,TTSError, STTConnectionError,ConfigurationError
 from voicestax.utils.logger import logger
 
 _UNFINISHED = {"uh", "um", "umm", "uhh", "er", "hmm", "and", "or", "but", "so",
@@ -1170,6 +1170,14 @@ def create_router(settings: VoiceSettings, custom_llm_provider=None) -> APIRoute
                         count += 1
                         logger.info("%s [IDLE] Prompting user (%d/%d)", log_prefix, count, len(prompts))
                         await agent.speak_idle_prompt(websocket, text)
+                        if agent.session_ended:          # TTS failed permanently
+                            stt_accepting = False
+                            conversation_started = False
+                            agent.reset_session_ended()
+                            await _stop_stt_and_wait()
+                            session.reset_session()
+                            await websocket.send_json({"type": "session_ended"})
+                            count = 0
                     else:
                         logger.info("%s [IDLE] No response; ending session", log_prefix)
                         await agent._handle_terminal_response(
@@ -1268,6 +1276,22 @@ def create_router(settings: VoiceSettings, custom_llm_provider=None) -> APIRoute
                                 greeting_message,
                                 session
                             )
+                        except ProviderPermanentError as e:
+                            # No point starting a voice session that cannot speak.
+                            await agent.report_permanent_failure(websocket, e)
+                            agent.reset_session_ended()
+                            conversation_started = False
+                            early_audio_buffer.clear()
+                            try:
+                                await _stop_stt_and_wait()
+                            except Exception:
+                                pass
+                            vad_manager.reset()
+                            vad_buffer.clear()
+                            stt_send_buffer.clear()
+                            session.reset_session()
+                            await websocket.send_json({"type": "session_ended"})
+                            continue
                         except TTSError as e:
                             logger.error(
                                 "%s [Router] Greeting TTS failed: %s",

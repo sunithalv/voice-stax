@@ -17,6 +17,7 @@ from voicestax.schemas.llm_schemas import LLMResponse
 from voicestax.session.barge_in import BargeInManager
 from voicestax.session.voice_session import SessionData
 from voicestax.utils.exceptions import (
+    ProviderPermanentError,
     SessionError,
     TTSError,
     WebSocketError,
@@ -304,6 +305,9 @@ class VoiceAgent:
         # Now wait for the audio to finish playing.
         await self._await_speech(websocket, speak_task)
 
+        if self._session_ended:                   # a provider failed permanently
+            return
+
         if timed_out:
             await asyncio.sleep(0.1)
             self.session.cancel_event.clear()
@@ -465,6 +469,9 @@ class VoiceAgent:
             )
             raise
 
+        except ProviderPermanentError as exc:
+            await self.report_permanent_failure(websocket, exc)
+
         except TTSError as exc:
             logger.error(
                 "%s [VoiceAgent] TTS failed: %s",
@@ -499,6 +506,43 @@ class VoiceAgent:
                 self.session.log_prefix(),
             )
     
+    # User-facing text for a permanent provider failure, per capability.
+    PERMANENT_FAILURE_MESSAGES = {
+        "tts": "Voice output is unavailable ({reason}). The session has ended.",
+        "stt": "Speech recognition is unavailable ({reason}). The session has ended.",
+        "llm": "The assistant is unavailable ({reason}). The session has ended.",
+    }
+
+    async def report_permanent_failure(
+        self, websocket: WebSocket, exc: ProviderPermanentError
+    ) -> None:
+        """Tell the client a provider failed for good and mark the session as ended.
+
+        The caller (the session loop) sees session_ended and cleans up: STT is
+        stopped, the session is reset and session_ended is sent.
+        """
+        logger.error(
+            "%s [VoiceAgent] %s provider failed permanently (reason=%s); ending session: %s",
+            self.session.log_prefix(),
+            exc.capability.upper(),
+            exc.reason,
+            exc.detail,
+        )
+        template = self.PERMANENT_FAILURE_MESSAGES.get(
+            exc.capability, "A required service is unavailable ({reason}). The session has ended."
+        )
+        try:
+            await websocket.send_json({
+                "type": "fatal_error",
+                "capability": exc.capability,
+                "reason": exc.reason,
+                "message": template.format(reason=exc.reason.replace("_", " ")),
+            })
+        except Exception as send_exc:
+            logger.warning("%s [VoiceAgent] Failed to send fatal_error event: %s",
+                           self.session.log_prefix(), send_exc)
+        self._session_ended = True
+
     async def _await_speech(self, websocket: WebSocket, speak_task) -> None:
         """Wait for the streamed answer to finish playing."""
         if speak_task is None:
@@ -508,6 +552,8 @@ class VoiceAgent:
         except asyncio.CancelledError:
             logger.info("%s [VoiceAgent] Speaking task cancelled", self.session.log_prefix())
             raise
+        except ProviderPermanentError as exc:
+            await self.report_permanent_failure(websocket, exc)
         except TTSError as exc:
             logger.error("%s [VoiceAgent] TTS failed: %s", self.session.log_prefix(), exc)
             try:
