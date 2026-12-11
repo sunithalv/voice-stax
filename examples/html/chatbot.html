@@ -148,6 +148,7 @@ let listeningReady = false;
 let pendingAudioFrames = [];
 let bufferingAudio = false;
 let playbackGeneration = 0;
+let playbackGain = null;
 
 const chat = document.getElementById("chat");
 const statusEl = document.getElementById("status");
@@ -370,7 +371,10 @@ async function playPCMChunk(bytes) {
             sampleRate: sampleRate
         });
     }
-
+    if (!playbackGain || playbackGain.context !== playbackAudioContext) {
+        playbackGain = playbackAudioContext.createGain();
+        playbackGain.connect(playbackAudioContext.destination);
+    }
     // Resume if browser suspended it.
     if (playbackAudioContext.state === "suspended") {
         await playbackAudioContext.resume();
@@ -408,7 +412,7 @@ async function playPCMChunk(bytes) {
         playbackAudioContext.createBufferSource();
 
     sourceNode.buffer = audioBuffer;
-    sourceNode.connect(playbackAudioContext.destination);
+    sourceNode.connect(playbackGain);
 
     // Schedule chunks continuously to avoid gaps.
     const now = playbackAudioContext.currentTime;
@@ -627,7 +631,16 @@ function connect() {
 
                 // Keep this: the server uses it to stop browser playback.
                 stopAudio();
+                if (playbackGain) playbackGain.gain.setValueAtTime(1, playbackAudioContext.currentTime);
+                return;
+            }
 
+            if (msg.type === "duck") {
+                if (playbackGain) playbackGain.gain.setTargetAtTime(0.5, playbackAudioContext.currentTime, 0.03);
+                return;
+            }
+            if (msg.type === "unduck") {
+                if (playbackGain) playbackGain.gain.setTargetAtTime(1.0, playbackAudioContext.currentTime, 0.05);
                 return;
             }
 

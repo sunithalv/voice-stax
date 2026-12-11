@@ -11,3 +11,4 @@ wheels/
 .env
 voicestax.log
 troubleshooting.md
+CLAUDE.md

@@ -121,6 +121,9 @@ class VoiceSettings(BaseSettings):
     
     incomplete_turn_hold_ms: int = 900
     cut_off_hold_ms: int = 500
+    # A reply cancelled before any audio played is merged with the next final
+    # if that final arrives within this many seconds of the cancel.
+    merge_continuation_window_s: float = 10.0
 
     # Fallbacks used when the LLM does not return the required
     # {"intent", "response"} JSON, whichever provider is used.

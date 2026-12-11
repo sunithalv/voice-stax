@@ -11,6 +11,7 @@ Responsibilities:
 """
 
 import asyncio
+import time
 from fastapi import WebSocket
 from voicestax.schemas.llm_schemas import LLMResponse
 from voicestax.session.barge_in import BargeInManager
@@ -58,6 +59,10 @@ class VoiceAgent:
         # Barge-in must be able to cancel TTS immediately.
         self._tts_task: asyncio.Task | None = None
 
+        # User text of the LLM turn currently in flight (None between turns).
+        # Used to merge a split utterance whose reply was cancelled unheard.
+        self._inflight_user_text: str | None = None
+
         self.barge_manager = BargeInManager(session)
 
         # Validate that the session has the providers required for a voice turn.
@@ -100,6 +105,8 @@ class VoiceAgent:
             task = self._tts_task
             if (task is None or task.done()) and not self.session.cancel_event.is_set():
                 self.session.set_state("listening")
+        finally:
+            self._inflight_user_text = None
 
     # Handle a single user transcript, including barge-in, local intents, LLM call, and TTS streaming.
     async def _handle_user_message(
@@ -170,6 +177,17 @@ class VoiceAgent:
             )
 
         # ---------------------------------------------------------------
+        # STEP 1b: Merge a split utterance.
+        #
+        # If the previous reply was cancelled before any of its audio was
+        # played, the user never heard it, so this final is a continuation
+        # of the same utterance (VAD ended the turn on a mid-speech pause).
+        # Join both halves into one user turn and drop the cancelled turn
+        # from history.
+        # ---------------------------------------------------------------
+        text = self._merge_continuation(text)
+
+        # ---------------------------------------------------------------
         # STEP 2: Handle high-confidence local intents.
         #
         # Explicit goodbye phrases and human handoff do not need an LLM call. This reduces
@@ -228,6 +246,9 @@ class VoiceAgent:
         async with self.session.processing_lock:
             self.session.set_state("processing")
             self.session.cancel_event.clear()     # must come BEFORE the speak task starts
+            self.session.reply_audio_sent = False
+            self.session.reply_start_speech_segment = -1
+            self._inflight_user_text = text
 
             speak_task = asyncio.create_task(
                 self.audio_manager.stream_text_from_queue(
@@ -340,7 +361,11 @@ class VoiceAgent:
                 ) from exc
         
         #After response is sent to frontend the state is in assistant speaking mode
-        if speak:  
+        if speak:
+            # A barge-in on the previous reply leaves cancel_event set. The LLM
+            # path clears it before speaking; local intents (e.g. "Goodbye") do
+            # not pass through there, so clear it here or the goodbye is cut off.
+            self.session.cancel_event.clear()
             self.session.set_state("speaking")
             logger.info(
                 "%s [VoiceAgent] Speaking terminal response: intent=%s",
@@ -498,6 +523,57 @@ class VoiceAgent:
             if self._tts_task is speak_task:
                 self._tts_task = None
        
+    def _merge_continuation(self, text: str) -> str:
+        """
+        Join this final onto the user text of a reply that was cancelled
+        before any audio played, and remove that cancelled turn from history.
+
+        Finals are processed one at a time, so the cancelled turn's LLM call
+        has finished and the history is settled when this runs.
+        """
+        prev = self.session.merge_candidate_text
+        cancelled_at = self.session.merge_candidate_time
+        self.session.merge_candidate_text = None
+        self.session.merge_candidate_time = 0.0
+
+        if not prev:
+            return text
+
+        window = getattr(self.session.settings, "merge_continuation_window_s", 10.0)
+        age = time.monotonic() - cancelled_at
+        if age > window:
+            logger.info(
+                "%s [VoiceAgent] Not merging: final arrived %.1fs after the "
+                "cancel (window %.1fs)",
+                self.session.log_prefix(), age, window,
+            )
+            return text
+
+        # Remove the cancelled turn: [user(prev), assistant] if the LLM had
+        # finished, or just [user(prev)] if it had not been popped already.
+        history = self.session.conversation_history
+        if (
+            len(history) >= 2
+            and history[-1].get("role") == "assistant"
+            and history[-2].get("role") == "user"
+            and history[-2].get("content") == prev
+        ):
+            del history[-2:]
+            removed = 2
+        elif history and history[-1].get("role") == "user" and history[-1].get("content") == prev:
+            history.pop()
+            removed = 1
+        else:
+            removed = 0
+
+        merged = f"{prev} {text}".strip()
+        logger.info(
+            "%s [VoiceAgent] Merged split utterance (%.1fs after cancel, "
+            "removed %d history message(s)): %r",
+            self.session.log_prefix(), age, removed, merged[:200],
+        )
+        return merged
+
     # Handles the cancellation of active TTS during barge-in.
     async def _cancel_tts(
         self,
@@ -520,6 +596,30 @@ class VoiceAgent:
             self.session.log_prefix(),
             reason,
         )
+
+        # If an LLM turn is in flight and the user was not reacting to its reply
+        # (none of it played yet, or the cancel comes from the same VAD speech
+        # segment that was already running when its audio started), the user was
+        # still finishing their sentence: remember its text so the next final
+        # can be merged into the same user turn.
+        same_segment = (
+            self.session.reply_start_speech_segment >= 0
+            and self.session.reply_start_speech_segment == self.session.user_speech_segment
+        )
+        if self._inflight_user_text and (
+            not self.session.reply_audio_sent or same_segment
+        ):
+            self.session.merge_candidate_text = self._inflight_user_text
+            self.session.merge_candidate_time = time.monotonic()
+            logger.info(
+                "%s [VoiceAgent] Reply cancelled while the user was still speaking "
+                "(audio_sent=%s, same_speech_segment=%s); "
+                "next final will be merged with: %r",
+                self.session.log_prefix(),
+                self.session.reply_audio_sent,
+                same_segment,
+                self._inflight_user_text[:100],
+            )
 
         # Signal cancellation to AudioManager and any other active pipeline
         # component that checks the session interruption state.

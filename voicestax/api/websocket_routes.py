@@ -23,6 +23,9 @@ from voicestax.providers.tts.factory import get_tts_provider
 from voicestax.providers.llm.factory import get_llm_provider
 from voicestax.providers.vad.factory import get_vad_provider
 from voicestax.core.provider_validation import ensure_all_valid
+from voicestax.utils.echo_filter import (
+    user_words, words_of, strip_echo_prefix, is_interrupt_only, INTERRUPT_WORDS, FILLERS,
+)
 from voicestax.utils.exceptions import ProviderInitializationError, WebSocketError, WebSocketConnectionError,TTSError, STTConnectionError,ConfigurationError
 from voicestax.utils.logger import logger
 
@@ -82,7 +85,6 @@ def create_router(settings: VoiceSettings, custom_llm_provider=None) -> APIRoute
 
         try:
             settings.validate_providers()
-            t0 = time.perf_counter()
             # Initialize providers based on settings
             stt_provider = get_stt_provider(
                 provider_name=settings.stt_provider,
@@ -91,11 +93,8 @@ def create_router(settings: VoiceSettings, custom_llm_provider=None) -> APIRoute
                 log_prefix=log_prefix,
                 **settings.stt_config
             )
-            logger.info("[STARTUP] STT construction: %.0f ms",
-            (time.perf_counter() - t0) * 1000)
             logger.info("%s STT initialized", log_prefix)
 
-            t0 = time.perf_counter()
             llm_provider = custom_llm_provider or get_llm_provider(
                 provider_name=settings.llm_provider,
                 api_key=settings.get_api_key("llm"),
@@ -103,11 +102,8 @@ def create_router(settings: VoiceSettings, custom_llm_provider=None) -> APIRoute
                 log_prefix=log_prefix,
                 **settings.llm_config,
             )
-            logger.info("[STARTUP] LLM construction: %.0f ms",
-            (time.perf_counter() - t0) * 1000)
             logger.info("%s LLM initialized", log_prefix)
-            
-            t0 = time.perf_counter()
+
             tts_provider = get_tts_provider(
                 provider_name=settings.tts_provider,
                 api_key=settings.get_api_key("tts"),
@@ -115,8 +111,6 @@ def create_router(settings: VoiceSettings, custom_llm_provider=None) -> APIRoute
                 log_prefix=log_prefix,
                 **settings.tts_config,
             )
-            logger.info("[STARTUP] TTS construction: %.0f ms",
-            (time.perf_counter() - t0) * 1000)
             logger.info("%s TTS initialized", log_prefix)
  
             # Add the providers to the session for later use
@@ -201,6 +195,12 @@ def create_router(settings: VoiceSettings, custom_llm_provider=None) -> APIRoute
             stt_send_buffer = bytearray()
             
             barge_in_confirmed = False
+            ducked = False                       # playback volume currently reduced
+            duck_restore_task = None
+            restored_words: set = set()          # (tts_generation, word) already judged "not enough"
+            last_cancelled_generation = -1
+            ECHO_TAIL_S = 4.0                    # keep filtering echo this long after a reply ends
+            DUCK_DECISION_S = 1.2                # one non-echo word and no second word by now -> restore
             
             # Initialize the VADManager with the configured thresholds and durations
             vad_manager = VADManager(
@@ -275,9 +275,32 @@ def create_router(settings: VoiceSettings, custom_llm_provider=None) -> APIRoute
             """Process final transcripts sequentially."""
             nonlocal held_prefix
             async with transcript_processing_lock:
+                if session_stopping or not conversation_started:
+                    logger.info(
+                        "%s [STT] Dropping transcript that arrived after the session ended: %r",
+                        log_prefix, text,
+                    )
+                    return
                 if held_prefix:
                     text = f"{held_prefix} {text}".strip()
                     held_prefix = ""
+
+                # A final that is only "Stop." / "Wait." / "Pause." means the user
+                # wants silence, not an answer, and must never end the session.
+                # Show it in the chat, skip the LLM, and forget any cancelled turn
+                # so the next sentence is not merged with it.
+                if is_interrupt_only(text):
+                    logger.info(
+                        "%s [BARGE-IN] Final %r is only an interrupt word; not sending to LLM",
+                        log_prefix, text,
+                    )
+                    session.merge_candidate_text = None
+                    session.merge_candidate_time = 0.0
+                    try:
+                        await send_transcription(text)
+                    except Exception:
+                        logger.exception("%s Failed to send user transcription", log_prefix)
+                    return
 
                 # No sentence-ending punctuation usually means the turn was cut off
                 # mid-sentence. If the user starts speaking again, hold and merge.
@@ -383,13 +406,26 @@ def create_router(settings: VoiceSettings, custom_llm_provider=None) -> APIRoute
         # Callback for receiving transcripts from the STT provider.
         def on_transcript(text: str, is_final: bool) -> None:
             """Queue final transcripts until their VAD timestamps are available."""
-
             if session_stopping or not conversation_started:
                 return
             
+            if text and not is_final:
+                if session.is_speaking and session.state == "speaking":
+                    _on_partial_while_speaking(text)
+                return
+
             if not text or not is_final:
                 return
 
+            if session.is_speaking or (
+                time.monotonic() - session.last_reply_end_time < ECHO_TAIL_S
+            ):
+                cleaned = strip_echo_prefix(text, session.echo_ref)
+                if not cleaned:
+                    logger.info("%s [STT] Dropping echo of the assistant's own voice: %r",
+                                log_prefix, text)
+                    return
+                text = cleaned
             stt_final_time = time.perf_counter()
             
             logger.info(
@@ -572,7 +608,7 @@ def create_router(settings: VoiceSettings, custom_llm_provider=None) -> APIRoute
             "min": None,
             "max": None,
         }
-        BARGE_IN_MIN_FRAMES = 25  # 500 ms of sustained speech to interrupt TTS
+
         barge_in_rms_response_key = None
         barge_in_rms_stats = {
             "speech": {"count": 0, "sum": 0.0, "min": None, "max": None},
@@ -778,6 +814,64 @@ def create_router(settings: VoiceSettings, custom_llm_provider=None) -> APIRoute
                 log_prefix,
             )
             return False
+        
+        def _spawn(coro):
+            task = asyncio.create_task(coro)
+            transcript_tasks.add(task)
+            task.add_done_callback(transcript_tasks.discard)
+            return task
+
+        async def _send_volume(kind: str) -> None:
+            try:
+                await websocket.send_json({"type": kind})
+            except Exception:
+                pass
+
+        async def _duck_then_restore(words: set, generation: int) -> None:
+            nonlocal ducked
+            await _send_volume("duck")
+            await asyncio.sleep(DUCK_DECISION_S)
+            if ducked:
+                ducked = False
+                restored_words.update((generation, w) for w in words)
+                logger.info("%s [BARGE-IN] No second word; restoring volume", log_prefix)
+                await _send_volume("unduck")
+
+        async def _cancel_for_barge_in() -> None:
+            nonlocal ducked
+            ducked = False
+            await agent._cancel_tts(websocket, send_stop_audio=True, reason="barge-in-partial")
+            await _send_volume("unduck")
+            if session.state == "speaking":
+                session.set_state("listening")
+
+        def _on_partial_while_speaking(text: str) -> None:
+            nonlocal ducked, duck_restore_task, last_cancelled_generation
+            generation = session.tts_generation
+            if generation == last_cancelled_generation:
+                return
+            # Before any reply audio has been sent nothing can be echo, so any
+            # real word means the user is still finishing their sentence: cancel
+            # at once (no audio played, so the next final is merged).
+            before_audio = not session.reply_audio_sent
+            if before_audio:
+                words = [w for w in words_of(text) if w not in FILLERS]
+            else:
+                words = user_words(text, session.echo_ref)
+            if not words:
+                return                           # echo or filler: ignore
+            if before_audio or len(words) >= 2 or any(w in INTERRUPT_WORDS for w in words):
+                last_cancelled_generation = generation
+                if duck_restore_task is not None:
+                    duck_restore_task.cancel()
+                logger.info("%s [BARGE-IN] Words over the reply %r; cancelling", log_prefix, words)
+                _spawn(_cancel_for_barge_in())
+                return
+            if ducked or (generation, words[0]) in restored_words:
+                return
+            ducked = True
+            logger.info("%s [BARGE-IN] One non-echo word %r; ducking", log_prefix, words)
+            duck_restore_task = _spawn(_duck_then_restore(set(words), generation))
 
         async def send_audio_to_stt(pcm_bytes: bytes):
             nonlocal barge_in_speech_frames
@@ -787,6 +881,7 @@ def create_router(settings: VoiceSettings, custom_llm_provider=None) -> APIRoute
             nonlocal endpoint_owed
             nonlocal barge_in_rms_response_key
             nonlocal endpoint_rms_stats
+
             try:
                 
                 # Process through VAD
@@ -870,6 +965,8 @@ def create_router(settings: VoiceSettings, custom_llm_provider=None) -> APIRoute
                     # Speech-start event: log the transition.
                     if "speech_started" in events:
                         last_speech_start_time = time.perf_counter()
+                        session.user_is_speaking = True
+                        session.user_speech_segment += 1
                         # A new utterance began during the endpoint grace period.
                         # Cancel only endpoint tasks that have not called the
                         # STT provider yet; an already-sent ForceEndpoint cannot
@@ -885,6 +982,11 @@ def create_router(settings: VoiceSettings, custom_llm_provider=None) -> APIRoute
                                 )
                                 endpoint_task.cancel()
                                 endpoint_owed = True
+                                pending_endpoint_tasks.pop(endpoint_time, None)
+                                try:
+                                    pending_speech_end_times.remove(endpoint_time)
+                                except ValueError:
+                                    pass
 
                         # Drop the previous end time so latency metrics are not
                         # measured from a stale endpoint.
@@ -894,71 +996,7 @@ def create_router(settings: VoiceSettings, custom_llm_provider=None) -> APIRoute
                             log_prefix,
                             session.state,
                         )
-
-                    # Count consecutive speech frames only while TTS is playing.
-                    if (
-                        session.state == "speaking"
-                        and session.is_speaking
-                        and is_speech
-                    ):
-                        barge_in_speech_frames += 1
-                    else:
-                        # Any silence or non-speaking state breaks the sequence.
-                        barge_in_speech_frames = 0
-                    
-                    # Require sustained speech before interrupting TTS.
-                    # For 20 ms VAD frames, 25 frames = 500 ms.
-                    if (
-                        session.state == "speaking"
-                        and session.is_speaking
-                        and barge_in_speech_frames >= BARGE_IN_MIN_FRAMES
-                    ):
-                        logger.info(
-                            "%s [BARGE-IN] consecutive_speech_frames=%d state=%s",
-                            log_prefix,
-                            barge_in_speech_frames,
-                            session.state,
-                        )
-                        barge_in_confirmed = True
-                        await agent._cancel_tts(
-                            websocket,
-                            send_stop_audio=True,
-                        )
-
-                        session.set_state("listening")
-                        barge_in_speech_frames = 0
-                        # Wait until AudioManager has completed TTS cleanup
-                        # and unmuted the STT provider.
-                        if await _wait_for_stt_ready_after_barge_in():                            
-                            if stt_send_buffer:
-                                logger.info(
-                                    "%s [BARGE-IN] Replaying %d buffered bytes to STT in 3200-byte batches",
-                                    log_prefix,
-                                    len(stt_send_buffer),
-                                )
-
-                                while len(stt_send_buffer) >= 3200:
-                                    audio_batch = bytes(stt_send_buffer[:3200])
-
-                                    await session.stt_provider.send_audio(audio_batch)
-
-                                    # Remove only the batch successfully sent.
-                                    del stt_send_buffer[:3200]
-
-                                    logger.debug(
-                                        "%s [BARGE-IN] Sent replay batch: %d bytes",
-                                        log_prefix,
-                                        len(audio_batch),
-                                    )
-
-                                logger.info(
-                                    "%s [BARGE-IN] Buffered audio replay complete; "
-                                    "%d bytes retained for subsequent audio",
-                                    log_prefix,
-                                    len(stt_send_buffer),
-                                )
-
-                    
+             
                     # Maximum segment duration: flush audio, but do NOT end the STT turn.
                     if "max_utterance" in events:
                         logger.info(
@@ -978,6 +1016,7 @@ def create_router(settings: VoiceSettings, custom_llm_provider=None) -> APIRoute
                     
                     # Genuine speech end: flush audio and finalize the STT turn.
                     if "speech_ended" in events:
+                        session.user_is_speaking = False
                         # Discard speech only if it was NOT a confirmed barge-in.
                         if session.state == "speaking" and not barge_in_confirmed:
                             logger.debug(
@@ -1412,6 +1451,7 @@ def create_router(settings: VoiceSettings, custom_llm_provider=None) -> APIRoute
                     barge_in_speech_frames = 0
                     endpoint_speech_frames = 0
                     barge_in_confirmed = False
+                    ducked = False
                     endpoint_owed = False
                     held_prefix = ""
 

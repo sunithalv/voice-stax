@@ -13,6 +13,7 @@ from voicestax.providers.tts.base import BaseTTSProvider
 from voicestax.providers.stt.base import BaseSTTProvider
 from voicestax.utils.exceptions import SessionStateError
 from voicestax.config.settings import VoiceSettings
+from voicestax.utils.echo_filter import EchoReference
 from voicestax.utils.logger import logger
 
 
@@ -94,6 +95,26 @@ class SessionData:
         # TTS start time and first chunk time 
         self.tts_start_time: float = 0.0
         self.tts_first_chunk_time: float = 0.0
+        
+        # Words of the reply being spoken, used to recognise the assistant's own echo.
+        self.echo_ref = EchoReference()
+        self.last_reply_end_time: float = 0.0
+
+        # Split-speech merge. reply_audio_sent is reset per LLM turn and set
+        # once the first audio chunk of that reply reaches the client. If a
+        # reply is cancelled before that, its user text is kept here so the
+        # next final can be merged into one user turn.
+        self.reply_audio_sent: bool = False
+        self.merge_candidate_text: Optional[str] = None
+        self.merge_candidate_time: float = 0.0
+        # VAD speech state. user_speech_segment counts VAD speech segments. When
+        # a reply's first audio is sent while the user is talking, that segment
+        # number is kept in reply_start_speech_segment (-1 otherwise). If the reply
+        # is cancelled during that SAME segment, the user was still finishing
+        # their sentence, so it is a split utterance, not a reaction to the reply.
+        self.user_is_speaking: bool = False
+        self.user_speech_segment: int = 0
+        self.reply_start_speech_segment: int = -1
 
     # Session state management methods
     def set_state(self, new_state: str):
@@ -194,4 +215,12 @@ class SessionData:
         self.llm_end_time = 0.0
         self.tts_start_time = 0.0
         self.tts_first_chunk_time = 0.0
+        self.echo_ref.clear()
+        self.last_reply_end_time = 0.0
+        self.reply_audio_sent = False
+        self.merge_candidate_text = None
+        self.merge_candidate_time = 0.0
+        self.user_is_speaking = False
+        self.user_speech_segment = 0
+        self.reply_start_speech_segment = -1
         self.conversation_history.clear()

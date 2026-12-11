@@ -295,19 +295,13 @@ class AssemblyAISTTProvider(BaseSTTProvider):
         self._muted = True
         self._last_partial = ""
 
-        logger.warning(
-        "%s [AssemblyAI] MUTE called; provider is now muted",
-        self.log_prefix,
-        )
+        logger.debug("%s [AssemblyAI] Muted", self.log_prefix)
 
     def unmute(self) -> None:
         """Resume microphone audio after TTS finishes."""
         self._muted = False
 
-        logger.warning(
-        "%s [AssemblyAI] UNMUTE called; provider is now unmuted",
-        self.log_prefix,
-        )
+        logger.debug("%s [AssemblyAI] Unmuted", self.log_prefix)
 
     
     async def send_audio(self, audio_chunk: bytes) -> None:
@@ -897,6 +891,7 @@ class AssemblyAISTTProvider(BaseSTTProvider):
                 "[AssemblyAI] Interim Turn stored: %s",
                 transcript,
             )
+            on_transcript(transcript, False)
             return
 
         logger.info(

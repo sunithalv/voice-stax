@@ -125,9 +125,9 @@ class AudioManager:
             getattr(self.tts_client, "output_format", None),
         )
         
-        # ── Mute STT as soon as TTS begins ───────────────────────────────────
-        if self.stt_client:
-            self.stt_client.mute()
+        # STT stays open during playback: barge-in is decided from the words STT
+        # hears, and the assistant's own echo is filtered out by text matching.
+        session.echo_ref.clear()
         return run
     
     async def stream_text_from_queue(self, websocket,
@@ -154,6 +154,7 @@ class AudioManager:
             text = first
             while text is not None:
                 if text.strip():
+                    session.echo_ref.add_text(text)
                     await slots.acquire()
                     synth = self._start_synthesis(text, session)
                     started.append(synth)
@@ -321,6 +322,10 @@ class AudioManager:
                 sent_at = time.perf_counter()
                 if run.first_chunk_sent_time == 0.0:
                     run.first_chunk_sent_time = sent_at
+                    session.reply_audio_sent = True
+                    session.reply_start_speech_segment = (
+                        session.user_speech_segment if session.user_is_speaking else -1
+                    )
                     tl = run.turn_latency
                     if tl is not None and tl.get("_speech_end_time"):
                         total = (sent_at - tl["_speech_end_time"]) * 1000
@@ -389,18 +394,6 @@ class AudioManager:
         logger.info("%s [TTS] completed", session.log_prefix())
 
     async def _release(self, session, run: _TTSRun):
-        """Your original `finally` block, unchanged except for `run.`"""
         if run.response_id == session.current_response_id:
             session.is_speaking = False
-
-        if self.stt_client:
-            try:
-                await asyncio.sleep(0.2)
-            finally:
-                if run.tts_generation == session.tts_generation:
-                    self.stt_client.unmute()
-                    logger.info("%s [STT] Unmuted by TTS generation %s",
-                                session.log_prefix(), run.tts_generation)
-                else:
-                    logger.info("%s [STT] Skipping unmute from stale TTS generation %s; current is %s",
-                                session.log_prefix(), run.tts_generation, session.tts_generation)
+        session.last_reply_end_time = time.monotonic()

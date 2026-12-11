@@ -7,6 +7,8 @@ class SentenceChunker:
     """Turns streamed text into speakable chunks."""
     _END = re.compile(r'([.!?।॥]+["\')\]]*\s+|\n+)')
     FIRST_MIN, LATER_MIN = 25, 60      # short first chunk = early audio
+    _CLAUSE = re.compile(r'[,;:]\s+')
+    FIRST_CLAUSE_MIN = 40   # first chunk may end at a comma once it is this long
 
     def __init__(self):
         self.buf, self.first = "", True
@@ -18,6 +20,13 @@ class SentenceChunker:
             min_len = self.FIRST_MIN if self.first else self.LATER_MIN
             cut = next((m.end() for m in self._END.finditer(self.buf)
                         if m.end() >= min_len), None)
+            
+            if self.first:
+                clause = next((m.end() for m in self._CLAUSE.finditer(self.buf)
+                               if m.end() >= self.FIRST_CLAUSE_MIN), None)
+                if clause is not None and (cut is None or clause < cut):
+                    cut = clause
+                    
             if cut is None:
                 break
             out.append(self.buf[:cut].strip())
