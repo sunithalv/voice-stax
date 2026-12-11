@@ -44,10 +44,12 @@ pip install voicestax
 Create a `.env` file in your application project:
 
 ```text
-ASSEMBLYAI_API_KEY=your_assemblyai_key
-ELEVENLABS_API_KEY=your_elevenlabs_key
-GROQ_API_KEY=your_groq_key
+STT_API_KEY=your_assemblyai_key
+TTS_API_KEY=your_elevenlabs_key
+LLM_API_KEY=your_groq_key
 ```
+
+The variable names are per capability, not per provider: `STT_API_KEY` is the key for whichever STT provider is selected (AssemblyAI by default), and likewise for `TTS_API_KEY` and `LLM_API_KEY`.
 
 The current default providers are:
 

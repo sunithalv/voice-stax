@@ -1,5 +1,5 @@
 [project]
-name = "voice-stax"
+name = "voicestax"
 version = "0.1.0"
 description = "A modular voice assistant framework with support for TTS, STT, and LLM providers, enabling conversational AI."
 readme = "README.md"
