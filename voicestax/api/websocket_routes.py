@@ -417,6 +417,16 @@ def create_router(settings: VoiceSettings, custom_llm_provider=None) -> APIRoute
             if not text or not is_final:
                 return
 
+            # A turn that STT ends during the reply is judged like a partial. A
+            # queued final waits behind the reply, so it cannot interrupt by
+            # itself and would only be answered after the reply finished.
+            if session.is_speaking and session.state == "speaking":
+                _on_partial_while_speaking(text)
+                if session.tts_generation != last_cancelled_generation:
+                    logger.info("%s [BARGE-IN] Not interrupting; ignoring final %r",
+                                log_prefix, text)
+                    return
+
             if session.is_speaking or (
                 time.monotonic() - session.last_reply_end_time < ECHO_TAIL_S
             ):
@@ -602,6 +612,9 @@ def create_router(settings: VoiceSettings, custom_llm_provider=None) -> APIRoute
         # otherwise real sentences get chopped into fragments like "Oh."
         endpoint_speech_frames = 0
         MIN_ENDPOINT_SPEECH_FRAMES = 10  # 200 ms at 20 ms frames
+        # Silence sent after speech that ends during a reply: 800 ms of PCM16 at
+        # 16 kHz. STT returns the last words only once more audio follows them.
+        BARGE_IN_TAIL_SILENCE = b"\x00" * 25600
         endpoint_rms_stats = {
             "count": 0,
             "sum": 0.0,
@@ -1017,13 +1030,20 @@ def create_router(settings: VoiceSettings, custom_llm_provider=None) -> APIRoute
                     # Genuine speech end: flush audio and finalize the STT turn.
                     if "speech_ended" in events:
                         session.user_is_speaking = False
-                        # Discard speech only if it was NOT a confirmed barge-in.
+                        # While the assistant speaks, barge-in is decided from partials,
+                        # so the turn is not force-ended. Flush the last words to STT.
                         if session.state == "speaking" and not barge_in_confirmed:
-                            logger.debug(
-                                "%s [VAD] Speech ended while assistant speaking; "
-                                "discarding unconfirmed audio",
-                                log_prefix,
-                            )
+                            if (endpoint_speech_frames >= MIN_ENDPOINT_SPEECH_FRAMES
+                                    and _stt_can_receive_audio()):
+                                logger.debug(
+                                    "%s [STT] Speech ended during reply; flushing "
+                                    "%d bytes + tail silence",
+                                    log_prefix,
+                                    len(stt_send_buffer),
+                                )
+                                await session.stt_provider.send_audio(
+                                    bytes(stt_send_buffer) + BARGE_IN_TAIL_SILENCE
+                                )
 
                             stt_send_buffer.clear()
                             endpoint_speech_frames = 0
