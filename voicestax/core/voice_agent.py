@@ -23,6 +23,7 @@ from voicestax.utils.exceptions import (
     WebSocketError,
 )
 from voicestax.utils.speech_stream import SpeechSink
+from voicestax.utils.fallback_audio import bundled_clip_path, load_pcm_clip
 from voicestax.utils.text_processing import detect_local_intent,prepare_text_for_tts
 from voicestax.utils.logger import logger
 
@@ -541,7 +542,28 @@ class VoiceAgent:
         except Exception as send_exc:
             logger.warning("%s [VoiceAgent] Failed to send fatal_error event: %s",
                            self.session.log_prefix(), send_exc)
+        if exc.capability == "tts":
+            await self._play_failure_clip(websocket)
         self._session_ended = True
+
+    async def _play_failure_clip(self, websocket: WebSocket) -> None:
+        """Play the pre-recorded 'voice unavailable' clip (no TTS call needed)."""
+        prefix = self.session.log_prefix()
+        rate = self.audio_manager.output_sample_rate()
+        if rate is None:
+            logger.warning("%s [VoiceAgent] TTS output is not PCM; skipping failure clip", prefix)
+            return
+        settings = self.session.settings
+        path = settings.tts_failure_audio or str(bundled_clip_path(settings.language))
+        pcm = load_pcm_clip(path, rate)
+        if not pcm:
+            return
+        try:
+            await self.audio_manager.play_pcm_clip(websocket, self.session, pcm)
+            logger.info("%s [VoiceAgent] Played failure clip %s (%.2f s)",
+                        prefix, path, len(pcm) / (2 * rate))
+        except Exception as play_exc:
+            logger.warning("%s [VoiceAgent] Failed to play failure clip: %s", prefix, play_exc)
 
     async def _await_speech(self, websocket: WebSocket, speak_task) -> None:
         """Wait for the streamed answer to finish playing."""

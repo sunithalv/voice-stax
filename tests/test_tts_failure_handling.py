@@ -7,7 +7,10 @@ Run:  python tests/test_tts_failure_handling.py   (pytest also works)
 """
 
 import asyncio
+import base64
 import sys
+import tempfile
+import wave
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))   # repo root, for standalone runs
@@ -19,6 +22,7 @@ from voicestax.core.audio_manager import AudioManager
 from voicestax.core.voice_agent import VoiceAgent
 from voicestax.providers.tts.elevenlabs import ElevenLabsTTSProvider
 from voicestax.session.voice_session import SessionData
+from voicestax.utils.fallback_audio import load_pcm_clip
 from voicestax.utils.exceptions import (
     ProviderPermanentError,
     TTSError,
@@ -156,6 +160,59 @@ def test_agent_reports_fatal_error_and_ends_session():
     assert fatal[0]["capability"] == "tts" and fatal[0]["reason"] == "quota_exceeded"
     assert "quota exceeded" in fatal[0]["message"]
     assert not any(m.get("type") == "tts_error" for m in ws.sent)
+    assert agent.session_ended
+
+    # The bundled failure clip is played after fatal_error (not via TTS).
+    types = [m.get("type") for m in ws.sent]
+    first_chunk = types.index("audio_chunk")
+    assert types.index("fatal_error") < first_chunk, types
+    assert types[-1] == "complete", types
+    clip = b"".join(base64.b64decode(m["audio"]) for m in ws.sent if m["type"] == "audio_chunk")
+    assert len(clip) > 24000, len(clip)          # > 0.5 s of 24 kHz PCM16
+
+
+# --- failure clip --------------------------------------------------------------
+
+def _write_wav(path, rate, seconds=0.5, channels=1):
+    n = int(rate * seconds)
+    with wave.open(str(path), "wb") as w:
+        w.setnchannels(channels); w.setsampwidth(2); w.setframerate(rate)
+        w.writeframes(b"\x10\x00" * n * channels)
+
+
+def test_clip_is_resampled_to_tts_rate():
+    with tempfile.TemporaryDirectory() as d:
+        path = Path(d) / "clip_16k.wav"
+        _write_wav(path, 16000, seconds=0.5)
+        pcm = load_pcm_clip(str(path), 24000)
+    assert len(pcm) == 12000 * 2, len(pcm)       # 0.5 s at 24 kHz = 12000 samples x 2 bytes
+
+
+def test_bad_clip_falls_back_to_text_only():
+    err = ApiError(status_code=401, body={"detail": {"status": "quota_exceeded"}})
+    session, audio = _session_and_audio(err)
+    with tempfile.TemporaryDirectory() as d:
+        stereo = Path(d) / "stereo.wav"
+        _write_wav(stereo, 24000, channels=2)
+        for path in (str(Path(d) / "missing.wav"), str(stereo)):
+            session.settings.tts_failure_audio = path
+            agent = VoiceAgent(session, audio, chat_engine=None)
+            ws = _FakeWebSocket()
+            asyncio.run(agent._stream_and_track(websocket=ws, text="Hello there."))
+            assert any(m.get("type") == "fatal_error" for m in ws.sent), path
+            assert not any(m.get("type") == "audio_chunk" for m in ws.sent), path
+            assert agent.session_ended, path
+
+
+def test_non_pcm_output_skips_clip():
+    err = ApiError(status_code=401, body={"detail": {"status": "quota_exceeded"}})
+    session, audio = _session_and_audio(err)
+    audio.tts_client.output_format = "mp3_44100_128"
+    agent = VoiceAgent(session, audio, chat_engine=None)
+    ws = _FakeWebSocket()
+    asyncio.run(agent._stream_and_track(websocket=ws, text="Hello there."))
+    assert any(m.get("type") == "fatal_error" for m in ws.sent)
+    assert not any(m.get("type") == "audio_chunk" for m in ws.sent)
     assert agent.session_ended
 
 

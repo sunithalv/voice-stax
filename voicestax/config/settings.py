@@ -50,6 +50,11 @@ class VoiceSettings(BaseSettings):
     tts_provider: str = "elevenlabs"
     tts_config: Dict[str, Any] = Field(default_factory=dict)
 
+    # WAV clip played when TTS fails permanently (e.g. quota used up), before the
+    # session ends. Mono 16-bit; resampled to the TTS output rate if needed.
+    # None: use the bundled clip for `language` (falls back to English).
+    tts_failure_audio: Optional[str] = None
+
     vad_provider: str = "webrtc"
     vad_config: Dict[str, Any] = Field(default_factory=dict)
 
