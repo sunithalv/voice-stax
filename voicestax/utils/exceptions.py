@@ -96,6 +96,12 @@ class LLMValidationError(LLMError):
     """Raised for LLM validation errors (e.g., invalid API key)."""
     pass
 
+class LLMPermanentError(ProviderPermanentError, LLMError):
+    """LLM failure that retrying will not fix (invalid key, no access, unknown model)."""
+
+    def __init__(self, reason: str, detail: str = ""):
+        super().__init__("llm", reason, detail)
+
 # ------------------ Audio Exceptions ----------------
 class AudioError(VoiceStaxError):
     """Raised for audio processing errors."""

@@ -244,6 +244,7 @@ class VoiceAgent:
         sink = SpeechSink(asyncio.get_running_loop(), transform=prepare_text_for_tts)
         speak_task = None
         timed_out = False 
+        permanent_error = None
 
         async with self.session.processing_lock:
             self.session.set_state("processing")
@@ -282,11 +283,19 @@ class VoiceAgent:
                 logger.error("%s [VoiceAgent] LLM request timed out after %.2f seconds",
                              self.session.log_prefix(),
                              self.session.settings.llm_timeout_seconds)
+            except ProviderPermanentError as exc:
+                permanent_error = exc             # reported once the lock is released
             except Exception as exc:
                 logger.error("%s [VoiceAgent] LLM request failed: %s: %s",
                              self.session.log_prefix(), type(exc).__name__, exc)
             finally:
                 sink.close()                      # safety net; ChatEngine also closes it
+
+        if permanent_error is not None:
+            await self._await_speech(websocket, speak_task)   # nothing queued; just finish
+            if not self._session_ended:
+                await self.report_permanent_failure(websocket, permanent_error)
+            return
 
         # Show the reply text now; its audio is already playing.
         if timed_out or not self.session.cancel_event.is_set():
@@ -544,7 +553,31 @@ class VoiceAgent:
                            self.session.log_prefix(), send_exc)
         if exc.capability == "tts":
             await self._play_failure_clip(websocket)
+        else:
+            await self._speak_apology(websocket)
         self._session_ended = True
+
+    async def _speak_apology(self, websocket: WebSocket) -> None:
+        """Say goodbye with TTS; fall back to the pre-recorded clip if TTS fails too.
+
+        The session state is deliberately not set to "speaking", so speech over
+        the apology does not cancel it.
+        """
+        prefix = self.session.log_prefix()
+        message = self.session.settings.provider_failure_message
+        try:
+            await websocket.send_json(
+                {"type": "transcript", "speaker": "assistant", "text": message}
+            )
+            self.session.cancel_event.clear()
+            await self.audio_manager.stream_text(
+                websocket, prepare_text_for_tts(message), self.session
+            )
+        except TTSError as tts_exc:
+            logger.error("%s [VoiceAgent] TTS failed for the apology too: %s", prefix, tts_exc)
+            await self._play_failure_clip(websocket)
+        except Exception as exc:
+            logger.warning("%s [VoiceAgent] Failed to deliver the apology: %s", prefix, exc)
 
     async def _play_failure_clip(self, websocket: WebSocket) -> None:
         """Play the pre-recorded 'voice unavailable' clip (no TTS call needed)."""

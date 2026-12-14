@@ -55,6 +55,13 @@ class VoiceSettings(BaseSettings):
     # None: use the bundled clip for `language` (falls back to English).
     tts_failure_audio: Optional[str] = None
 
+    # Spoken before the session ends when the LLM or STT fails permanently.
+    # Set it in the language of `language`.
+    provider_failure_message: str = (
+        "I'm sorry, I'm having a technical problem and can't continue right now. "
+        "Please try again later. Goodbye."
+    )
+
     vad_provider: str = "webrtc"
     vad_config: Dict[str, Any] = Field(default_factory=dict)
 
