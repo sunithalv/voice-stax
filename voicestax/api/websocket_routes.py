@@ -611,6 +611,8 @@ def create_router(settings: VoiceSettings, custom_llm_provider=None) -> APIRoute
         # (coughs, clicks, speaker echo) should not finalize the STT turn,
         # otherwise real sentences get chopped into fragments like "Oh."
         endpoint_speech_frames = 0
+        # When the user's last speech ended during a reply, without a ForceEndpoint.
+        reply_speech_end_time = 0.0
         MIN_ENDPOINT_SPEECH_FRAMES = 10  # 200 ms at 20 ms frames
         # Silence sent after speech that ends during a reply: 800 ms of PCM16 at
         # 16 kHz. STT returns the last words only once more audio follows them.
@@ -857,6 +859,28 @@ def create_router(settings: VoiceSettings, custom_llm_provider=None) -> APIRoute
             await _send_volume("unduck")
             if session.state == "speaking":
                 session.set_state("listening")
+            _end_interrupting_turn()
+
+        def _end_interrupting_turn() -> None:
+            """End the STT turn of speech that stopped the reply after it had ended.
+
+            Speech that ends during a reply gets no ForceEndpoint, so without this
+            the assistant stays silent until the user speaks again. If the user is
+            still talking, the normal speech_ended path handles it.
+            """
+            nonlocal reply_speech_end_time
+            speech_end_time, reply_speech_end_time = reply_speech_end_time, 0.0
+            if not speech_end_time or session.user_is_speaking:
+                return
+            if not getattr(session.stt_provider, "last_partial", ""):
+                return                   # STT has already delivered the final
+            logger.info("%s [BARGE-IN] Speech had already ended; ending the STT turn now",
+                        log_prefix)
+            pending_speech_end_times.append(speech_end_time)
+            task = asyncio.create_task(_force_end_turn(speech_end_time))
+            endpoint_tasks.add(task)
+            pending_endpoint_tasks[speech_end_time] = task
+            task.add_done_callback(endpoint_tasks.discard)
 
         def _on_partial_while_speaking(text: str) -> None:
             nonlocal ducked, duck_restore_task, last_cancelled_generation
@@ -892,6 +916,7 @@ def create_router(settings: VoiceSettings, custom_llm_provider=None) -> APIRoute
             nonlocal barge_in_confirmed
             nonlocal last_speech_start_time
             nonlocal endpoint_owed
+            nonlocal reply_speech_end_time
             nonlocal barge_in_rms_response_key
             nonlocal endpoint_rms_stats
 
@@ -980,6 +1005,7 @@ def create_router(settings: VoiceSettings, custom_llm_provider=None) -> APIRoute
                         last_speech_start_time = time.perf_counter()
                         session.user_is_speaking = True
                         session.user_speech_segment += 1
+                        reply_speech_end_time = 0.0
                         # A new utterance began during the endpoint grace period.
                         # Cancel only endpoint tasks that have not called the
                         # STT provider yet; an already-sent ForceEndpoint cannot
@@ -1044,6 +1070,7 @@ def create_router(settings: VoiceSettings, custom_llm_provider=None) -> APIRoute
                                 await session.stt_provider.send_audio(
                                     bytes(stt_send_buffer) + BARGE_IN_TAIL_SILENCE
                                 )
+                                reply_speech_end_time = time.perf_counter()
 
                             stt_send_buffer.clear()
                             endpoint_speech_frames = 0
@@ -1497,6 +1524,7 @@ def create_router(settings: VoiceSettings, custom_llm_provider=None) -> APIRoute
                     barge_in_confirmed = False
                     ducked = False
                     endpoint_owed = False
+                    reply_speech_end_time = 0.0
                     held_prefix = ""
 
                     # Reset session only after outstanding processing has stopped.
