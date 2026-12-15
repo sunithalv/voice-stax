@@ -26,7 +26,7 @@ from voicestax.core.provider_validation import ensure_all_valid
 from voicestax.utils.echo_filter import (
     user_words, words_of, strip_echo_prefix, is_interrupt_only, INTERRUPT_WORDS, FILLERS,
 )
-from voicestax.utils.exceptions import ProviderInitializationError, ProviderPermanentError, WebSocketError, WebSocketConnectionError,TTSError, STTConnectionError,ConfigurationError
+from voicestax.utils.exceptions import ProviderInitializationError, ProviderPermanentError, WebSocketError, WebSocketConnectionError,TTSError, STTConnectionError, STTPermanentError,ConfigurationError
 from voicestax.utils.logger import logger
 
 _UNFINISHED = {"uh", "um", "umm", "uhh", "er", "hmm", "and", "or", "but", "so",
@@ -262,6 +262,9 @@ def create_router(settings: VoiceSettings, custom_llm_provider=None) -> APIRoute
         # Track background tasks so they can be cancelled during Stop.
         transcript_tasks: set[asyncio.Task] = set()
         reconnect_tasks: set[asyncio.Task] = set() 
+        stt_failure = None            # STTPermanentError waiting to end the session
+        stt_failures = 0              # stream failures since the last transcript
+        stt_starting = False          # True until the Start request has STT ready
         transcript_processing_lock = asyncio.Lock() 
         held_prefix = ""              # a final that looks cut off, waiting for its continuation
         held_flush_task = None
@@ -408,6 +411,10 @@ def create_router(settings: VoiceSettings, custom_llm_provider=None) -> APIRoute
             """Queue final transcripts until their VAD timestamps are available."""
             if session_stopping or not conversation_started:
                 return
+
+            nonlocal stt_failures
+            if text:
+                stt_failures = 0
             
             if text and not is_final:
                 if session.is_speaking and session.state == "speaking":
@@ -478,7 +485,7 @@ def create_router(settings: VoiceSettings, custom_llm_provider=None) -> APIRoute
             stt_reconnecting = True
             try:
                 for attempt in range(1, 4):
-                    if session_stopping or not conversation_started:
+                    if session_stopping or not conversation_started or stt_failure:
                         return
                     # Let the old stream task finish its cleanup first.
                     old_task = getattr(session.stt_provider, "_stream_task", None)
@@ -510,19 +517,72 @@ def create_router(settings: VoiceSettings, custom_llm_provider=None) -> APIRoute
                     await asyncio.sleep(attempt)
 
                 logger.error("%s [STT] Reconnect failed", log_prefix)
+                if conversation_started and not session_stopping:
+                    _fail_stt(STTPermanentError("reconnect_failed"))
             finally:
                 stt_reconnecting = False
 
         def on_error(e: Exception):
-            if session_stopping:
+            nonlocal stt_failures
+            if session_stopping or stt_failure:
+                return
+
+            if isinstance(e, STTPermanentError):
+                _fail_stt(e)
                 return
 
             asyncio.create_task(send_error_message(str(e)))
 
-            if isinstance(e, STTConnectionError) and conversation_started:
-                task = asyncio.create_task(_reconnect_stt())
-                reconnect_tasks.add(task)
+            # While starting, the Start path reports a stream that never gets ready.
+            if not conversation_started or stt_starting:
+                return
+
+            stt_failures += 1
+            if stt_failures >= 3:
+                _fail_stt(STTPermanentError("repeated_failures", str(e)[:200]))
+                return
+            task = asyncio.create_task(_reconnect_stt())
+            reconnect_tasks.add(task)
+            task.add_done_callback(reconnect_tasks.discard)
+
+        def _fail_stt(exc: STTPermanentError) -> None:
+            """Stop listening and end the session with a spoken apology."""
+            nonlocal stt_failure, stt_accepting
+            if stt_failure or not conversation_started:
+                return
+            stt_failure = exc
+            stt_accepting = False
+            if not stt_starting:      # otherwise the Start path ends it after the greeting
+                task = asyncio.create_task(_end_session_for_stt_failure())
+                reconnect_tasks.add(task)          # Stop cancels it
                 task.add_done_callback(reconnect_tasks.discard)
+
+        async def _end_session_for_stt_failure() -> None:
+            nonlocal stt_failure, stt_accepting, conversation_started
+            exc = stt_failure
+            conversation_started = False     # no new turns or reconnects from here on
+            stt_accepting = False
+            try:
+                early_audio_buffer.clear()
+                await agent._cancel_tts(websocket, send_stop_audio=True, reason="stt_failed")
+                async with transcript_processing_lock:     # let the cancelled turn finish
+                    await agent.report_permanent_failure(websocket, exc)
+                    agent.reset_session_ended()
+                    try:
+                        await _stop_stt_and_wait()
+                    except Exception:
+                        logger.exception("%s Failed to stop STT after its failure", log_prefix)
+                    vad_manager.reset()
+                    vad_buffer.clear()
+                    stt_send_buffer.clear()
+                    pending_speech_end_times.clear()
+                    pending_final_transcripts.clear()
+                    session.reset_session()
+                    await websocket.send_json({"type": "session_ended"})
+            except Exception:
+                logger.exception("%s Failed to end the session after an STT failure", log_prefix)
+            finally:
+                stt_failure = None
 
         # Helper function to handle user messages, send them to the agent, and manage session state
         async def _handle_message(
@@ -1273,7 +1333,8 @@ def create_router(settings: VoiceSettings, custom_llm_provider=None) -> APIRoute
                 else:
                     continue
                 # User clicks start.Prevents the user from starting the session twice.
-                if data.get("type") == "start" and not conversation_started:
+                if (data.get("type") == "start" and not conversation_started
+                        and not stt_failure):      # not while a failed session is closing
                     if not validation_task.done():
                         await websocket.send_json({"type": "validating_providers"})
                     try:
@@ -1288,6 +1349,8 @@ def create_router(settings: VoiceSettings, custom_llm_provider=None) -> APIRoute
                         validation_task = _start_validation()   # next Start retries
                         continue                    
                     conversation_started = True
+                    stt_starting = True
+                    stt_failures = 0
                     # Re-warm the LLM connection while the greeting plays
                     _warm = getattr(llm_provider, "warmup", None)
                     if callable(_warm):
@@ -1364,6 +1427,9 @@ def create_router(settings: VoiceSettings, custom_llm_provider=None) -> APIRoute
                                         "the WebSocket may be closing.",
                                         log_prefix,
                                     )
+                    if stt_failure:           # reported while the greeting played
+                        await _end_session_for_stt_failure()
+                        continue
                     try:
                         # Send a greeting_done message to the frontend to indicate that the greeting has finished playing
                         await websocket.send_json({"type": "greeting_done"})
@@ -1373,7 +1439,7 @@ def create_router(settings: VoiceSettings, custom_llm_provider=None) -> APIRoute
                     
                     # Wait for STT provider to be ready before accepting audio
                     wait_attempts = 0
-                    while not session.stt_provider.is_ready:
+                    while not session.stt_provider.is_ready and not stt_failure:
                         stream_task = getattr(session.stt_provider, "_stream_task", None)
                         if stream_task is not None and stream_task.done():
                             logger.error(
@@ -1390,6 +1456,10 @@ def create_router(settings: VoiceSettings, custom_llm_provider=None) -> APIRoute
                                 log_prefix,
                             )
                             break
+                    if stt_failure:
+                        await _end_session_for_stt_failure()
+                        continue
+                    stt_starting = False
                     if not session.stt_provider.is_ready:
                         logger.error(
                             "%s [Router] STT connection failed.",
@@ -1526,6 +1596,9 @@ def create_router(settings: VoiceSettings, custom_llm_provider=None) -> APIRoute
                     endpoint_owed = False
                     reply_speech_end_time = 0.0
                     held_prefix = ""
+                    stt_failure = None
+                    stt_failures = 0
+                    stt_starting = False
 
                     # Reset session only after outstanding processing has stopped.
                     session.reset_session()

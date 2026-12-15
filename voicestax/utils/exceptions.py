@@ -56,6 +56,12 @@ class STTValidationError(STTError):
     """Raised for STT validation errors (e.g., invalid API key)."""
     pass
 
+class STTPermanentError(ProviderPermanentError, STTError):
+    """STT failure that retrying will not fix (bad key, no funds, bad parameters)."""
+
+    def __init__(self, reason: str, detail: str = ""):
+        super().__init__("stt", reason, detail)
+
 # ------------------ TTS Exceptions ----------------
 class TTSError(VoiceStaxError):
     """Raised for errors in text-to-speech provider."""
