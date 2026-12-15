@@ -219,7 +219,11 @@ class ElevenLabsTTSProvider(BaseTTSProvider):
             ) from e
     
     def warmup(self) -> None:
-        """Synthesize a few characters so the connection and voice/model are warm."""
+        """Synthesize a few characters so the connection and voice/model are warm.
+
+        Raises TTSPermanentError if the request can never work (quota used up,
+        invalid key, unknown voice). Other failures are only logged.
+        """
         try:
             for _ in self.client.text_to_speech.convert(
                 text="Hi.",
@@ -229,8 +233,17 @@ class ElevenLabsTTSProvider(BaseTTSProvider):
             ):
                 pass  # consume fully so the connection returns to the pool
             logger.info("%s [ElevenLabs] Warm-up complete", self.log_prefix)
+        except ApiError as exc:
+            # str(exc) includes every HTTP header; log only what matters.
+            status, message = _error_detail(exc)
+            logger.warning("%s [ElevenLabs] Warm-up failed: HTTP %s %s: %s",
+                           self.log_prefix, exc.status_code, status, message)
+            reason = _permanent_reason(exc)
+            if reason:
+                raise TTSPermanentError(reason, message) from exc
         except Exception as exc:
-            logger.warning("%s [ElevenLabs] Warm-up failed (ignored): %s", self.log_prefix, exc)
+            logger.warning("%s [ElevenLabs] Warm-up failed (ignored): %s: %s",
+                           self.log_prefix, type(exc).__name__, str(exc)[:200])
     
     def _iter_with_retry(self, params):
         for attempt in (1, 2):

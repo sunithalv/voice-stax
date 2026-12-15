@@ -219,7 +219,11 @@ class GroqLLMProvider(BaseLLMProvider):
             ) from exc
     
     def warmup(self) -> None:
-        """Send a 1-token request so the first real turn doesn't pay connection/cold-start cost."""
+        """Send a 1-token request so the first real turn doesn't pay connection/cold-start cost.
+
+        Raises LLMPermanentError if the request can never work (invalid key,
+        unknown model). Other failures are only logged.
+        """
         try:
             self.client.chat.completions.create(
                 model=self.model,
@@ -228,7 +232,11 @@ class GroqLLMProvider(BaseLLMProvider):
             )
             logger.info("%s [Groq] Warm-up complete", self.log_prefix)
         except Exception as exc:
-            logger.warning("%s [Groq] Warm-up failed (ignored): %s", self.log_prefix, exc)
+            logger.warning("%s [Groq] Warm-up failed: %s: %s",
+                           self.log_prefix, type(exc).__name__, str(exc)[:200])
+            reason = _permanent_reason(exc) if isinstance(exc, APIStatusError) else None
+            if reason:
+                raise LLMPermanentError(reason, str(exc)[:200]) from exc
     
     def _create_stream(
         self,

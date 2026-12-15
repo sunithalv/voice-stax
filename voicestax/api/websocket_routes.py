@@ -127,14 +127,23 @@ def create_router(settings: VoiceSettings, custom_llm_provider=None) -> APIRoute
             session.tts_provider = audio_manager
             
             # Warm up the providers to reduce latency on the first request
+            # Returns a permanent failure found by a warm-up, or None.
             async def _warm_providers():
                 loop = asyncio.get_running_loop()
                 tasks = []
-                for p in (llm_provider, tts_provider):
+                providers = [llm_provider]
+                if settings.stt_warmup:
+                    providers.append(stt_provider)
+                if settings.tts_warmup:
+                    providers.append(tts_provider)
+                for p in providers:
                     fn = getattr(p, "warmup", None)   # custom providers may not have it
                     if callable(fn):
                         tasks.append(loop.run_in_executor(None, fn))
-                await asyncio.gather(*tasks, return_exceptions=True)
+                results = await asyncio.gather(*tasks, return_exceptions=True)
+                return next(
+                    (r for r in results if isinstance(r, ProviderPermanentError)), None
+                )
 
             warmup_task = asyncio.create_task(_warm_providers())
             
@@ -265,6 +274,7 @@ def create_router(settings: VoiceSettings, custom_llm_provider=None) -> APIRoute
         stt_failure = None            # STTPermanentError waiting to end the session
         stt_failures = 0              # stream failures since the last transcript
         stt_starting = False          # True until the Start request has STT ready
+        greeting_task = None
         transcript_processing_lock = asyncio.Lock() 
         held_prefix = ""              # a final that looks cut off, waiting for its continuation
         held_flush_task = None
@@ -552,7 +562,9 @@ def create_router(settings: VoiceSettings, custom_llm_provider=None) -> APIRoute
                 return
             stt_failure = exc
             stt_accepting = False
-            if not stt_starting:      # otherwise the Start path ends it after the greeting
+            if greeting_task is not None:      # no point finishing the greeting
+                greeting_task.cancel()
+            if not stt_starting:      # otherwise the Start path ends it
                 task = asyncio.create_task(_end_session_for_stt_failure())
                 reconnect_tasks.add(task)          # Stop cancels it
                 task.add_done_callback(reconnect_tasks.discard)
@@ -1348,13 +1360,29 @@ def create_router(settings: VoiceSettings, custom_llm_provider=None) -> APIRoute
                         })
                         validation_task = _start_validation()   # next Start retries
                         continue                    
+
+                    # A finished warm-up may already know the call cannot work.
+                    # Never wait for it: the same failure is handled later too.
+                    warm_failure = (
+                        warmup_task.result() if warmup_task.done() else None
+                    )
+                    if warm_failure:
+                        await agent.report_permanent_failure(websocket, warm_failure)
+                        agent.reset_session_ended()
+                        session.reset_session()
+                        await websocket.send_json({"type": "session_ended"})
+                        warmup_task = asyncio.create_task(_warm_providers())  # recheck
+                        continue
+
                     conversation_started = True
                     stt_starting = True
                     stt_failures = 0
                     # Re-warm the LLM connection while the greeting plays
                     _warm = getattr(llm_provider, "warmup", None)
                     if callable(_warm):
-                        asyncio.get_running_loop().run_in_executor(None, _warm)
+                        rewarm = asyncio.get_running_loop().run_in_executor(None, _warm)
+                        # A permanent failure is reported by the turn itself.
+                        rewarm.add_done_callback(lambda f: f.cancelled() or f.exception())
                     try:
                         # Send a greeting_started message to the frontend to indicate that the greeting is about to be played
                         await websocket.send_json({"type": "greeting_started"})
@@ -1381,16 +1409,27 @@ def create_router(settings: VoiceSettings, custom_llm_provider=None) -> APIRoute
                         # Flag to prevent greeting from being interrupted by speaker echo or tts leakage
                         session.ignore_barge_in_once = True
                         try:
-                            await audio_manager.stream_text(
-                                websocket,
-                                greeting_message,
-                                session
+                            # A task, so that an STT failure can cut it short.
+                            greeting_task = asyncio.create_task(
+                                audio_manager.stream_text(
+                                    websocket,
+                                    greeting_message,
+                                    session
+                                )
                             )
+                            if stt_failure:
+                                greeting_task.cancel()
+                            await asyncio.wait({greeting_task})
+                            if not greeting_task.cancelled():
+                                greeting_task.result()      # raises TTS errors
                         except ProviderPermanentError as e:
                             # No point starting a voice session that cannot speak.
                             await agent.report_permanent_failure(websocket, e)
                             agent.reset_session_ended()
                             conversation_started = False
+                            # STT may have failed too; this session is over either way.
+                            stt_failure = None
+                            stt_starting = False
                             early_audio_buffer.clear()
                             try:
                                 await _stop_stt_and_wait()
@@ -1427,6 +1466,7 @@ def create_router(settings: VoiceSettings, custom_llm_provider=None) -> APIRoute
                                         "the WebSocket may be closing.",
                                         log_prefix,
                                     )
+                    greeting_task = None
                     if stt_failure:           # reported while the greeting played
                         await _end_session_for_stt_failure()
                         continue

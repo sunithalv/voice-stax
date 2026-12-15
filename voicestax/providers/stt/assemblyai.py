@@ -17,6 +17,7 @@ from typing import Any, Callable, Optional
 from urllib.parse import urlencode
 
 import websockets
+from websockets.sync.client import connect as sync_connect
 import re
 import time
 
@@ -288,6 +289,40 @@ class AssemblyAISTTProvider(BaseSTTProvider):
     def last_partial(self) -> str:
         return self._last_partial
     
+    def warmup(self) -> None:
+        """Open a stream and close it, to find permanent failures before a call.
+
+        The API key check does not catch a rejected stt_config or used-up funds:
+        AssemblyAI reports those only on the streaming connection. Raises
+        STTPermanentError for them; other failures are only logged.
+        """
+        try:
+            with sync_connect(
+                self._build_stream_url(),
+                additional_headers={"Authorization": self.api_key},
+                ssl=SSL_CONTEXT,
+                open_timeout=8,
+                close_timeout=2,
+            ) as ws:
+                data = json.loads(ws.recv(timeout=8))        # Begin or Error
+                if data.get("type") != "Error":
+                    ws.send(json.dumps({"type": "Terminate"}))
+                    logger.info("%s [AssemblyAI] Warm-up complete", self.log_prefix)
+                    return
+                error = _stream_error(data.get("error_code"), data.get("error", ""), STTError)
+        except websockets.exceptions.ConnectionClosed as exc:
+            close = exc.rcvd
+            error = _stream_error(close.code if close else None, str(exc), STTError)
+        except Exception as exc:
+            status = getattr(getattr(exc, "response", None), "status_code", None)
+            error = (STTPermanentError(f"http_{status}", str(exc)[:200])
+                     if status in _PERMANENT_HANDSHAKE_STATUS else exc)
+
+        logger.warning("%s [AssemblyAI] Warm-up failed: %s: %s",
+                       self.log_prefix, type(error).__name__, str(error)[:300])
+        if isinstance(error, STTPermanentError):
+            raise error
+
     def validate_api_key(self) -> bool:
         import httpx
         try:

@@ -55,6 +55,14 @@ class VoiceSettings(BaseSettings):
     # None: use the bundled clip for `language` (falls back to English).
     tts_failure_audio: Optional[str] = None
 
+    # Synthesize a short phrase when a client connects, to cut the delay of the
+    # first reply and detect a used-up quota early. Costs a few credits each time.
+    tts_warmup: bool = True
+
+    # Open and close an STT stream when a client connects, so a bad stt_config or
+    # used-up funds are reported before the greeting.
+    stt_warmup: bool = True
+
     # Spoken before the session ends when the LLM or STT fails permanently.
     # Set it in the language of `language`.
     provider_failure_message: str = (

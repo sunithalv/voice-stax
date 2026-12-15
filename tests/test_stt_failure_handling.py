@@ -13,6 +13,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 sys.path[:0] = [str(ROOT), str(ROOT / "tests")]        # for standalone runs
 
+from elevenlabs.core.api_error import ApiError
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
@@ -102,24 +103,27 @@ class _FakeSTT:
         return True
 
 
-def _run(stt, until):
+def _run(stt, until, tts_error=None, presses=1):
     """Press Start and collect server messages until a message of type `until`."""
     async def no_validation(items):
         return None
 
     originals = (routes.get_stt_provider, routes.get_tts_provider, routes.ensure_all_valid)
     routes.get_stt_provider = lambda **kw: stt
-    routes.get_tts_provider = lambda **kw: _tts_provider()
+    routes.get_tts_provider = lambda **kw: _tts_provider(tts_error)
     routes.ensure_all_valid = no_validation
     try:
         app = FastAPI()
-        settings = VoiceSettings(stt_api_key="x", llm_api_key="x", tts_api_key="x")
+        settings = VoiceSettings(stt_api_key="x", llm_api_key="x", tts_api_key="x",
+                                 tts_warmup=False)
         app.include_router(routes.create_router(settings, custom_llm_provider=object()))
         seen = []
         with TestClient(app).websocket_connect("/ws/chat") as ws:
-            ws.send_json({"type": "start"})
-            while not seen or seen[-1]["type"] != until:
+            for _ in range(presses):
+                ws.send_json({"type": "start"})
                 seen.append(ws.receive_json())
+                while seen[-1]["type"] != until:
+                    seen.append(ws.receive_json())
         return settings, seen
     finally:
         routes.get_stt_provider, routes.get_tts_provider, routes.ensure_all_valid = originals
@@ -156,6 +160,14 @@ def test_dropped_stream_reconnects_then_gives_up():
     settings, seen = _run(stt, "session_ended")
     _check_apology_and_end(settings, seen, "repeated_failures")
     assert stt.starts == 3, stt.starts          # the first start and two reconnects
+
+
+def test_start_still_works_when_tts_and_stt_both_fail():
+    quota = ApiError(status_code=401, body={"detail": {"status": "quota_exceeded"}})
+    failure = (0, STTPermanentError("invalid_settings"))
+    stt = _FakeSTT([failure, failure])
+    _, seen = _run(stt, "session_ended", tts_error=quota, presses=2)
+    assert [m["type"] for m in seen].count("session_ended") == 2
 
 
 def test_temporary_failure_at_start_can_be_retried():
