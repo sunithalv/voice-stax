@@ -429,6 +429,7 @@ def create_router(settings: VoiceSettings, custom_llm_provider=None) -> APIRoute
             nonlocal stt_failures
             if text:
                 stt_failures = 0
+                session.last_idle_reset_time = time.time()     # the user said something
             
             if text and not is_final:
                 if session.is_speaking and session.state == "speaking":
@@ -1300,7 +1301,7 @@ def create_router(settings: VoiceSettings, custom_llm_provider=None) -> APIRoute
                     continue
                 if session.state != "listening":
                     continue
-                if time.time() - session.last_activity_time < idle_limit:
+                if time.time() - session.last_idle_reset_time < idle_limit:
                     continue
                 try:
                     if count < len(prompts):

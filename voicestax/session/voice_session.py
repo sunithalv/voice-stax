@@ -78,6 +78,9 @@ class SessionData:
         # -------------------------------
         self.session_start_time: float = time.time()
         self.last_activity_time: float = time.time()
+        # Idle watchdog clock: restarts on words (STT text) and state changes, never on
+        # raw VAD bursts, so room noise cannot keep a silent session alive.
+        self.last_idle_reset_time: float = time.time()
 
         # Latency metrics for each stage of the voice session pipeline.
         self.latency_metrics: dict[str, float] = {}
@@ -135,6 +138,7 @@ class SessionData:
         old_state = self.state
         self.state = new_state
         self.last_activity_time = time.time()
+        self.last_idle_reset_time = self.last_activity_time
         
         logger.info(
             f"[Session {self.session_id}] [STATE] "
@@ -212,6 +216,7 @@ class SessionData:
         self.cancel_event.clear()
 
         self.last_activity_time = time.time()
+        self.last_idle_reset_time = self.last_activity_time
         self.latency_metrics.clear()
         self.current_turn_latency = None
         self.turn_count = 0
