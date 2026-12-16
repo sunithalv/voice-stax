@@ -23,6 +23,7 @@ from voicestax.providers.tts.factory import get_tts_provider
 from voicestax.providers.llm.factory import get_llm_provider
 from voicestax.providers.vad.factory import get_vad_provider
 from voicestax.core.provider_validation import ensure_all_valid
+from voicestax.utils.audio_gate import UtteranceAudioGate
 from voicestax.utils.echo_filter import (
     user_words, words_of, strip_echo_prefix, is_interrupt_only, is_restatement,
     INTERRUPT_WORDS, FILLERS,
@@ -204,6 +205,7 @@ def create_router(settings: VoiceSettings, custom_llm_provider=None) -> APIRoute
             vad_buffer = bytearray()
             #Stores speech frames that will be sent to stt.
             stt_send_buffer = bytearray()
+            audio_gate = UtteranceAudioGate()
             
             barge_in_confirmed = False
             ducked = False                       # playback volume currently reduced
@@ -1056,14 +1058,25 @@ def create_router(settings: VoiceSettings, custom_llm_provider=None) -> APIRoute
                     elif barge_in_rms_response_key is not None:
                         _log_and_reset_barge_in_rms("assistant_stopped")
 
-                    # Buffer speech audio for STT.
+                    # Buffer audio for STT: the whole confirmed utterance (not only
+                    # the frames the VAD flags as speech) plus a short pre-roll.
                     if is_speech:
                         endpoint_speech_frames += 1
                         
                         if endpoint_speech_frames >= MIN_ENDPOINT_SPEECH_FRAMES:
                             session.last_activity_time = time.time()
-                            
-                        stt_send_buffer.extend(frame)
+
+                    utterance_audio = audio_gate.push(
+                        frame, is_speech, vad_manager.in_speech,
+                        "speech_started" in events, "speech_ended" in events,
+                    )
+                    if "speech_ended" in events:
+                        logger.info(
+                            "%s [STT] Utterance audio: %d frames sent, %d flagged as speech",
+                            log_prefix, audio_gate.frames_sent, audio_gate.speech_frames,
+                        )
+                    if utterance_audio:
+                        stt_send_buffer.extend(utterance_audio)
 
                         if (len(stt_send_buffer) >= 3200
                             and _stt_can_receive_audio()):
