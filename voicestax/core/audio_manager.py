@@ -328,6 +328,7 @@ class AudioManager:
                 if run.first_chunk_sent_time == 0.0:
                     run.first_chunk_sent_time = sent_at
                     session.reply_audio_sent = True
+                    session.tts_failures = 0          # TTS is working
                     session.reply_start_speech_segment = (
                         session.user_speech_segment if session.user_is_speaking else -1
                     )

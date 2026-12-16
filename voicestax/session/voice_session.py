@@ -17,6 +17,10 @@ from voicestax.utils.echo_filter import EchoReference
 from voicestax.utils.logger import logger
 
 
+# This many temporary failures of one provider in a row are treated as permanent.
+MAX_CONSECUTIVE_FAILURES = 3
+
+
 class SessionData:
     """
     Holds runtime state for a single voice session.
@@ -115,6 +119,8 @@ class SessionData:
         self.user_is_speaking: bool = False
         self.user_speech_segment: int = 0
         self.reply_start_speech_segment: int = -1
+        self.llm_failures = 0       # consecutive temporary failures
+        self.tts_failures = 0
 
     # Session state management methods
     def set_state(self, new_state: str):
@@ -223,4 +229,6 @@ class SessionData:
         self.user_is_speaking = False
         self.user_speech_segment = 0
         self.reply_start_speech_segment = -1
+        self.llm_failures = 0       # consecutive temporary failures
+        self.tts_failures = 0
         self.conversation_history.clear()

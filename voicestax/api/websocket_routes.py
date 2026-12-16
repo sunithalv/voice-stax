@@ -27,6 +27,7 @@ from voicestax.utils.echo_filter import (
     user_words, words_of, strip_echo_prefix, is_interrupt_only, INTERRUPT_WORDS, FILLERS,
 )
 from voicestax.utils.exceptions import ProviderInitializationError, ProviderPermanentError, WebSocketError, WebSocketConnectionError,TTSError, STTConnectionError, STTPermanentError,ConfigurationError
+from voicestax.session.voice_session import MAX_CONSECUTIVE_FAILURES
 from voicestax.utils.logger import logger
 
 _UNFINISHED = {"uh", "um", "umm", "uhh", "er", "hmm", "and", "or", "but", "so",
@@ -548,7 +549,7 @@ def create_router(settings: VoiceSettings, custom_llm_provider=None) -> APIRoute
                 return
 
             stt_failures += 1
-            if stt_failures >= 3:
+            if stt_failures >= MAX_CONSECUTIVE_FAILURES:
                 _fail_stt(STTPermanentError("repeated_failures", str(e)[:200]))
                 return
             task = asyncio.create_task(_reconnect_stt())
@@ -1442,6 +1443,7 @@ def create_router(settings: VoiceSettings, custom_llm_provider=None) -> APIRoute
                             await websocket.send_json({"type": "session_ended"})
                             continue
                         except TTSError as e:
+                            session.tts_failures += 1
                             logger.error(
                                 "%s [Router] Greeting TTS failed: %s",
                                 log_prefix,
