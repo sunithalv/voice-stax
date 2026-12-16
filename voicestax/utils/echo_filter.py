@@ -70,6 +70,22 @@ def user_words(text: str, ref: EchoReference, tail: int = 4) -> list[str]:
     return [w for w, f in pairs if f and w not in FILLERS]
 
 
+def is_restatement(text: str, reference: str | None, threshold: float = 0.6) -> bool:
+    """True if `text` is STT saying the user's current question again.
+
+    After a turn is finalised STT can re-open it and re-transcribe the same audio
+    (with small mishearings). Most word pairs of such a copy are already in the
+    question being answered; a real continuation brings new word pairs.
+    """
+    words = words_of(text)
+    ref_words = words_of(reference or "")
+    if len(words) < 3 or len(ref_words) < 2:
+        return False
+    ref_pairs = set(zip(ref_words, ref_words[1:]))
+    pairs = list(zip(words, words[1:]))
+    return sum(p in ref_pairs for p in pairs) / len(pairs) >= threshold
+
+
 def is_interrupt_only(text: str) -> bool:
     """True if the text is only interrupt words, ignoring fillers ("Stop.", "Uh, wait")."""
     words = [w for w in words_of(text) if w not in FILLERS]

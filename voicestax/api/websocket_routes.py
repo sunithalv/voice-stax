@@ -24,7 +24,8 @@ from voicestax.providers.llm.factory import get_llm_provider
 from voicestax.providers.vad.factory import get_vad_provider
 from voicestax.core.provider_validation import ensure_all_valid
 from voicestax.utils.echo_filter import (
-    user_words, words_of, strip_echo_prefix, is_interrupt_only, INTERRUPT_WORDS, FILLERS,
+    user_words, words_of, strip_echo_prefix, is_interrupt_only, is_restatement,
+    INTERRUPT_WORDS, FILLERS,
 )
 from voicestax.utils.exceptions import ProviderInitializationError, ProviderPermanentError, WebSocketError, WebSocketConnectionError,TTSError, STTConnectionError, STTPermanentError,ConfigurationError
 from voicestax.session.voice_session import MAX_CONSECUTIVE_FAILURES
@@ -964,6 +965,10 @@ def create_router(settings: VoiceSettings, custom_llm_provider=None) -> APIRoute
             # real word means the user is still finishing their sentence: cancel
             # at once (no audio played, so the next final is merged).
             before_audio = not session.reply_audio_sent
+            if before_audio and is_restatement(text, agent._inflight_user_text):
+                logger.info("%s [BARGE-IN] Ignoring STT re-transcription of the "
+                            "current question: %r", log_prefix, text)
+                return
             if before_audio:
                 words = [w for w in words_of(text) if w not in FILLERS]
             else:

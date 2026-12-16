@@ -8,7 +8,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))   # repo root, for standalone runs
 
-from voicestax.utils.echo_filter import EchoReference, strip_echo_prefix, user_words
+from voicestax.utils.echo_filter import EchoReference, is_restatement, strip_echo_prefix, user_words
 
 REPLY = "Computer vision covers image recognition, object detection and more."
 
@@ -66,6 +66,20 @@ def test_clear_forgets_counts():
     ref = _ref()
     ref.clear()
     assert user_words("image recognition", ref) == ["image", "recognition"]
+
+
+def test_restatement_of_the_current_question():
+    q = "Can you tell me the details about computer vision?"
+    assert is_restatement("Can you tell me the details about company", q)
+    assert is_restatement("Can you tell me the details about computer vision", q)
+
+
+def test_real_continuation_is_not_a_restatement():
+    q = "Can you tell me the details about computer vision?"
+    assert not is_restatement("and also tell me about cars", q)
+    assert not is_restatement("what about speech recognition", q)
+    assert not is_restatement("stop", q)
+    assert not is_restatement("Can you tell me", None)
 
 
 if __name__ == "__main__":
