@@ -654,6 +654,15 @@ function connect() {
                 return;
             }
 
+            // A provider failed for good (e.g. TTS quota used up). The server
+            // ends the session right after this and sends session_ended.
+            if (msg.type === "fatal_error") {
+                console.error("Fatal provider error:", msg.capability, msg.reason);
+                addMsg("ai", `Error: ${msg.message}`);
+                statusEl.textContent = msg.message;
+                return;
+            }
+
             if (msg.type === "tts_error") {
 
                 console.error(

@@ -15,13 +15,17 @@ import time
 from fastapi import WebSocket
 from voicestax.schemas.llm_schemas import LLMResponse
 from voicestax.session.barge_in import BargeInManager
-from voicestax.session.voice_session import SessionData
+from voicestax.session.voice_session import MAX_CONSECUTIVE_FAILURES, SessionData
 from voicestax.utils.exceptions import (
+    LLMPermanentError,
+    ProviderPermanentError,
+    TTSPermanentError,
     SessionError,
     TTSError,
     WebSocketError,
 )
 from voicestax.utils.speech_stream import SpeechSink
+from voicestax.utils.fallback_audio import bundled_clip_path, load_pcm_clip
 from voicestax.utils.text_processing import detect_local_intent,prepare_text_for_tts
 from voicestax.utils.logger import logger
 
@@ -242,6 +246,8 @@ class VoiceAgent:
         sink = SpeechSink(asyncio.get_running_loop(), transform=prepare_text_for_tts)
         speak_task = None
         timed_out = False 
+        llm_error = None
+        permanent_error = None
 
         async with self.session.processing_lock:
             self.session.set_state("processing")
@@ -280,11 +286,30 @@ class VoiceAgent:
                 logger.error("%s [VoiceAgent] LLM request timed out after %.2f seconds",
                              self.session.log_prefix(),
                              self.session.settings.llm_timeout_seconds)
+            except ProviderPermanentError as exc:
+                permanent_error = exc             # reported once the lock is released
             except Exception as exc:
+                llm_error = exc
                 logger.error("%s [VoiceAgent] LLM request failed: %s: %s",
                              self.session.log_prefix(), type(exc).__name__, exc)
             finally:
                 sink.close()                      # safety net; ChatEngine also closes it
+
+        # Count temporary failures; one caused by a barge-in does not count.
+        if llm_succeeded:
+            self.session.llm_failures = 0
+        elif timed_out or (llm_error and not self.session.cancel_event.is_set()):
+            self.session.llm_failures += 1
+            if self.session.llm_failures >= MAX_CONSECUTIVE_FAILURES:
+                permanent_error = LLMPermanentError(
+                    "repeated_failures", str(llm_error or "timed out")[:200]
+                )
+
+        if permanent_error is not None:
+            await self._await_speech(websocket, speak_task)   # nothing queued; just finish
+            if not self._session_ended:
+                await self.report_permanent_failure(websocket, permanent_error)
+            return
 
         # Show the reply text now; its audio is already playing.
         if timed_out or not self.session.cancel_event.is_set():
@@ -303,6 +328,9 @@ class VoiceAgent:
 
         # Now wait for the audio to finish playing.
         await self._await_speech(websocket, speak_task)
+
+        if self._session_ended:                   # a provider failed permanently
+            return
 
         if timed_out:
             await asyncio.sleep(0.1)
@@ -465,30 +493,11 @@ class VoiceAgent:
             )
             raise
 
-        except TTSError as exc:
-            logger.error(
-                "%s [VoiceAgent] TTS failed: %s",
-                self.session.log_prefix(),
-                exc,
-            )
+        except ProviderPermanentError as exc:
+            await self.report_permanent_failure(websocket, exc)
 
-            try:
-                await websocket.send_json(
-                    {
-                        "type": "tts_error",
-                        "message": (
-                            "I'm sorry, I'm having trouble speaking "
-                            "right now. Please try again."
-                        ),
-                        "response_id": self.session.current_response_id,
-                    }
-                )
-            except Exception as send_exc:
-                logger.warning(
-                    "%s [VoiceAgent] Failed to send TTS error event: %s",
-                    self.session.log_prefix(),
-                    send_exc,
-                )
+        except TTSError as exc:
+            await self._handle_tts_failure(websocket, exc)
 
         finally:
             if self._tts_task is tts_task:
@@ -499,6 +508,110 @@ class VoiceAgent:
                 self.session.log_prefix(),
             )
     
+    # User-facing text for a permanent provider failure, per capability.
+    PERMANENT_FAILURE_MESSAGES = {
+        "tts": "Voice output is unavailable ({reason}). The session has ended.",
+        "stt": "Speech recognition is unavailable ({reason}). The session has ended.",
+        "llm": "The assistant is unavailable ({reason}). The session has ended.",
+    }
+
+    async def report_permanent_failure(
+        self, websocket: WebSocket, exc: ProviderPermanentError
+    ) -> None:
+        """Tell the client a provider failed for good and mark the session as ended.
+
+        The caller (the session loop) sees session_ended and cleans up: STT is
+        stopped, the session is reset and session_ended is sent.
+        """
+        logger.error(
+            "%s [VoiceAgent] %s provider failed permanently (reason=%s); ending session: %s",
+            self.session.log_prefix(),
+            exc.capability.upper(),
+            exc.reason,
+            exc.detail,
+        )
+        template = self.PERMANENT_FAILURE_MESSAGES.get(
+            exc.capability, "A required service is unavailable ({reason}). The session has ended."
+        )
+        try:
+            await websocket.send_json({
+                "type": "fatal_error",
+                "capability": exc.capability,
+                "reason": exc.reason,
+                "message": template.format(reason=exc.reason.replace("_", " ")),
+            })
+        except Exception as send_exc:
+            logger.warning("%s [VoiceAgent] Failed to send fatal_error event: %s",
+                           self.session.log_prefix(), send_exc)
+        if exc.capability == "tts":
+            await self._play_failure_clip(websocket)
+        else:
+            await self._speak_apology(websocket)
+        self._session_ended = True
+
+    async def _speak_apology(self, websocket: WebSocket) -> None:
+        """Say goodbye with TTS; fall back to the pre-recorded clip if TTS fails too.
+
+        The session state is deliberately not set to "speaking", so speech over
+        the apology does not cancel it.
+        """
+        prefix = self.session.log_prefix()
+        message = self.session.settings.provider_failure_message
+        try:
+            await websocket.send_json(
+                {"type": "transcript", "speaker": "assistant", "text": message}
+            )
+            self.session.cancel_event.clear()
+            await self.audio_manager.stream_text(
+                websocket, prepare_text_for_tts(message), self.session
+            )
+        except TTSError as tts_exc:
+            logger.error("%s [VoiceAgent] TTS failed for the apology too: %s", prefix, tts_exc)
+            await self._play_failure_clip(websocket)
+        except Exception as exc:
+            logger.warning("%s [VoiceAgent] Failed to deliver the apology: %s", prefix, exc)
+
+    async def _play_failure_clip(self, websocket: WebSocket) -> None:
+        """Play the pre-recorded 'voice unavailable' clip (no TTS call needed)."""
+        prefix = self.session.log_prefix()
+        rate = self.audio_manager.output_sample_rate()
+        if rate is None:
+            logger.warning("%s [VoiceAgent] TTS output is not PCM; skipping failure clip", prefix)
+            return
+        settings = self.session.settings
+        path = settings.tts_failure_audio or str(bundled_clip_path(settings.language))
+        pcm = load_pcm_clip(path, rate)
+        if not pcm:
+            return
+        try:
+            await self.audio_manager.play_pcm_clip(websocket, self.session, pcm)
+            logger.info("%s [VoiceAgent] Played failure clip %s (%.2f s)",
+                        prefix, path, len(pcm) / (2 * rate))
+        except Exception as play_exc:
+            logger.warning("%s [VoiceAgent] Failed to play failure clip: %s", prefix, play_exc)
+
+    async def _handle_tts_failure(self, websocket: WebSocket, exc: TTSError) -> None:
+        """A temporary TTS failure: tell the client, or give up if it keeps failing."""
+        prefix = self.session.log_prefix()
+        logger.error("%s [VoiceAgent] TTS failed: %s", prefix, exc)
+
+        self.session.tts_failures += 1
+        if self.session.tts_failures >= MAX_CONSECUTIVE_FAILURES:
+            await self.report_permanent_failure(
+                websocket, TTSPermanentError("repeated_failures", str(exc)[:200])
+            )
+            return
+
+        try:
+            await websocket.send_json({
+                "type": "tts_error",
+                "message": "I'm sorry, I'm having trouble speaking right now. Please try again.",
+                "response_id": self.session.current_response_id,
+            })
+        except Exception as send_exc:
+            logger.warning("%s [VoiceAgent] Failed to send TTS error event: %s",
+                           prefix, send_exc)
+
     async def _await_speech(self, websocket: WebSocket, speak_task) -> None:
         """Wait for the streamed answer to finish playing."""
         if speak_task is None:
@@ -508,17 +621,10 @@ class VoiceAgent:
         except asyncio.CancelledError:
             logger.info("%s [VoiceAgent] Speaking task cancelled", self.session.log_prefix())
             raise
+        except ProviderPermanentError as exc:
+            await self.report_permanent_failure(websocket, exc)
         except TTSError as exc:
-            logger.error("%s [VoiceAgent] TTS failed: %s", self.session.log_prefix(), exc)
-            try:
-                await websocket.send_json({
-                    "type": "tts_error",
-                    "message": "I'm sorry, I'm having trouble speaking right now. Please try again.",
-                    "response_id": self.session.current_response_id,
-                })
-            except Exception as send_exc:
-                logger.warning("%s [VoiceAgent] Failed to send TTS error event: %s",
-                               self.session.log_prefix(), send_exc)
+            await self._handle_tts_failure(websocket, exc)
         finally:
             if self._tts_task is speak_task:
                 self._tts_task = None

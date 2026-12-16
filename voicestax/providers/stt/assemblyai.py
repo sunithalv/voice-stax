@@ -17,6 +17,7 @@ from typing import Any, Callable, Optional
 from urllib.parse import urlencode
 
 import websockets
+from websockets.sync.client import connect as sync_connect
 import re
 import time
 
@@ -24,6 +25,7 @@ from voicestax.providers.stt.base import BaseSTTProvider
 from voicestax.utils.exceptions import (
     STTConnectionError,
     STTError,
+    STTPermanentError,
     STTStreamingError,
 )
 from voicestax.utils.logger import logger
@@ -32,6 +34,30 @@ from voicestax.utils.http import SSL_CONTEXT
 
 TranscriptCallback = Callable[[str, bool], None]
 ErrorCallback = Callable[[Exception], None]
+
+
+# AssemblyAI reports account and key problems as close code 1008 *after* the
+# connection is accepted, so the code and text decide, not the handshake.
+_PERMANENT_HANDSHAKE_STATUS = {400, 401, 402, 403, 404}
+_REASONS_BY_TEXT = (
+    ("invalid api key", "invalid_api_key"),
+    ("api key is disabled", "api_key_disabled"),
+    ("insufficient funds", "insufficient_funds"),
+    ("missing authorization", "missing_api_key"),
+)
+
+
+def _stream_error(code, message: str, temporary: type) -> Exception:
+    """STTPermanentError if reconnecting cannot help, otherwise `temporary`."""
+    text = str(message).lower()
+    # A rejected setting (e.g. unknown speech_model in stt_config); seen live.
+    if "user input validation error" in text:
+        return STTPermanentError("invalid_settings", str(message)[:300])
+    if code == 1008 and "too many" not in text:     # "too many sessions" clears up
+        reason = next((r for needle, r in _REASONS_BY_TEXT if needle in text),
+                      "unauthorized")
+        return STTPermanentError(reason, str(message)[:200])
+    return temporary(str(message))
 
 
 class AssemblyAISTTProvider(BaseSTTProvider):
@@ -263,6 +289,40 @@ class AssemblyAISTTProvider(BaseSTTProvider):
     def last_partial(self) -> str:
         return self._last_partial
     
+    def warmup(self) -> None:
+        """Open a stream and close it, to find permanent failures before a call.
+
+        The API key check does not catch a rejected stt_config or used-up funds:
+        AssemblyAI reports those only on the streaming connection. Raises
+        STTPermanentError for them; other failures are only logged.
+        """
+        try:
+            with sync_connect(
+                self._build_stream_url(),
+                additional_headers={"Authorization": self.api_key},
+                ssl=SSL_CONTEXT,
+                open_timeout=8,
+                close_timeout=2,
+            ) as ws:
+                data = json.loads(ws.recv(timeout=8))        # Begin or Error
+                if data.get("type") != "Error":
+                    ws.send(json.dumps({"type": "Terminate"}))
+                    logger.info("%s [AssemblyAI] Warm-up complete", self.log_prefix)
+                    return
+                error = _stream_error(data.get("error_code"), data.get("error", ""), STTError)
+        except websockets.exceptions.ConnectionClosed as exc:
+            close = exc.rcvd
+            error = _stream_error(close.code if close else None, str(exc), STTError)
+        except Exception as exc:
+            status = getattr(getattr(exc, "response", None), "status_code", None)
+            error = (STTPermanentError(f"http_{status}", str(exc)[:200])
+                     if status in _PERMANENT_HANDSHAKE_STATUS else exc)
+
+        logger.warning("%s [AssemblyAI] Warm-up failed: %s: %s",
+                       self.log_prefix, type(error).__name__, str(error)[:300])
+        if isinstance(error, STTPermanentError):
+            raise error
+
     def validate_api_key(self) -> bool:
         import httpx
         try:
@@ -622,9 +682,12 @@ class AssemblyAISTTProvider(BaseSTTProvider):
                             exc,
                         )
 
+                        close = exc.rcvd
                         on_error(
-                            STTConnectionError(
-                                f"AssemblyAI connection closed: {exc}"
+                            _stream_error(
+                                close.code if close else None,
+                                f"AssemblyAI connection closed: {exc}",
+                                STTConnectionError,
                             )
                         )
                         break
@@ -662,13 +725,17 @@ class AssemblyAISTTProvider(BaseSTTProvider):
             # Avoid reporting a second error if the receive loop already
             # delivered an error callback and the provider was stopped.
             if self._is_listening:
-                on_error(
-                    STTStreamingError(
-                        "AssemblyAI streaming failed. "
-                        "Check your stt_config parameters and API key. "
-                        f"Details: {exc}"
+                status = getattr(getattr(exc, "response", None), "status_code", None)
+                if status in _PERMANENT_HANDSHAKE_STATUS:
+                    on_error(STTPermanentError(f"http_{status}", str(exc)[:200]))
+                else:
+                    on_error(
+                        STTStreamingError(
+                            "AssemblyAI streaming failed. "
+                            "Check your stt_config parameters and API key. "
+                            f"Details: {exc}"
+                        )
                     )
-                )
 
         finally:
             self._is_listening = False
@@ -852,12 +919,13 @@ class AssemblyAISTTProvider(BaseSTTProvider):
             )
 
             logger.error(
-                "%s [AssemblyAI] Provider error: %s",
+                "%s [AssemblyAI] Provider error (code=%s): %s",
                 self.log_prefix,
+                data.get("error_code"),
                 error_message,
             )
 
-            on_error(STTError(str(error_message)))
+            on_error(_stream_error(data.get("error_code"), error_message, STTError))
             self._is_listening = False
             return
 

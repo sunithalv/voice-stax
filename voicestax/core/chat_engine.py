@@ -11,7 +11,7 @@ import time
 from typing import Any
 
 from voicestax.schemas.llm_schemas import LLMResponse
-from voicestax.utils.exceptions import LLMError
+from voicestax.utils.exceptions import LLMError, ProviderPermanentError
 from voicestax.utils.logger import logger
 from voicestax.utils.text_processing import matches_phrase
 
@@ -556,6 +556,11 @@ class ChatEngine:
 
                     interrupted = session.cancel_event.is_set()
 
+                except ProviderPermanentError:
+                    if history and history[-1] is user_message:
+                        history.pop()
+                    raise
+
                 except Exception as retry_exc:
                     logger.error(
                         "%s [LLM] Retry without JSON mode failed: "
@@ -604,6 +609,9 @@ class ChatEngine:
                     type(exc).__name__,
                     exc,
                 )
+
+                if isinstance(exc, ProviderPermanentError):
+                    raise                     # keep the type: the agent ends the session
 
                 raise LLMError(
                     f"LLM request failed: {exc}"

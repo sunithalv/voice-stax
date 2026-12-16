@@ -50,6 +50,26 @@ class VoiceSettings(BaseSettings):
     tts_provider: str = "elevenlabs"
     tts_config: Dict[str, Any] = Field(default_factory=dict)
 
+    # WAV clip played when TTS fails permanently (e.g. quota used up), before the
+    # session ends. Mono 16-bit; resampled to the TTS output rate if needed.
+    # None: use the bundled clip for `language` (falls back to English).
+    tts_failure_audio: Optional[str] = None
+
+    # Synthesize a short phrase when a client connects, to cut the delay of the
+    # first reply and detect a used-up quota early. Costs a few credits each time.
+    tts_warmup: bool = True
+
+    # Open and close an STT stream when a client connects, so a bad stt_config or
+    # used-up funds are reported before the greeting.
+    stt_warmup: bool = True
+
+    # Spoken before the session ends when the LLM or STT fails permanently.
+    # Set it in the language of `language`.
+    provider_failure_message: str = (
+        "I'm sorry, I'm having a technical problem and can't continue right now. "
+        "Please try again later. Goodbye."
+    )
+
     vad_provider: str = "webrtc"
     vad_config: Dict[str, Any] = Field(default_factory=dict)
 

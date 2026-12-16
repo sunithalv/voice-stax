@@ -7,6 +7,7 @@ import asyncio
 import time
 import threading
 from dataclasses import dataclass, field
+from typing import Optional
 from voicestax.providers.stt.base import BaseSTTProvider
 from voicestax.providers.tts.base import BaseTTSProvider
 from voicestax.utils.exceptions import TTSError, AudioProcessingError, WebSocketError
@@ -284,7 +285,11 @@ class AudioManager:
                     chunk = bytes(combined)
 
                 if isinstance(chunk, Exception):
-                    raise TTSError(f"TTS provider failed: {chunk}")
+                    # Keep the provider's error type (e.g. TTSPermanentError)
+                    # so the agent can tell permanent from temporary failures.
+                    if isinstance(chunk, TTSError):
+                        raise chunk
+                    raise TTSError(f"TTS provider failed: {chunk}") from chunk
                 if chunk is None:
                     break
 
@@ -323,6 +328,7 @@ class AudioManager:
                 if run.first_chunk_sent_time == 0.0:
                     run.first_chunk_sent_time = sent_at
                     session.reply_audio_sent = True
+                    session.tts_failures = 0          # TTS is working
                     session.reply_start_speech_segment = (
                         session.user_speech_segment if session.user_is_speaking else -1
                     )
@@ -392,6 +398,38 @@ class AudioManager:
 
         session.ignore_barge_in_once = True      # only on natural completion
         logger.info("%s [TTS] completed", session.log_prefix())
+
+    def output_sample_rate(self) -> Optional[int]:
+        """Sample rate of the TTS output if it is raw PCM (e.g. 'pcm_24000'), else None."""
+        output_format = str(getattr(self.tts_client, "output_format", "") or "").lower()
+        if not output_format.startswith("pcm_"):
+            return None
+        try:
+            return int(output_format.split("_")[1])
+        except (IndexError, ValueError):
+            return None
+
+    async def play_pcm_clip(self, websocket, session, pcm: bytes) -> None:
+        """Send pre-recorded PCM16 audio to the client and wait until it has played.
+
+        Used when TTS itself is unavailable, so it does not call the TTS provider
+        and ignores barge-in: the clip is short and the session ends right after.
+        """
+        response_id = session.current_response_id
+        for start in range(0, len(pcm), self.PCM_MESSAGE_BYTES):
+            await websocket.send_json({
+                "type": "audio_chunk",
+                "audio": base64.b64encode(pcm[start:start + self.PCM_MESSAGE_BYTES]).decode(),
+                "encoding": "pcm_s16le",
+                "response_id": response_id,
+            })
+        started = time.perf_counter()
+        await websocket.send_json({"type": "complete", "full_text": "",
+                                   "response_id": response_id, "encoding": "pcm_s16le"})
+        remaining = (started + self._pcm_duration_seconds(len(pcm))
+                     + self.CLIENT_PREBUFFER_SECONDS - time.perf_counter())
+        if remaining > 0:
+            await asyncio.sleep(remaining)
 
     async def _release(self, session, run: _TTSRun):
         if run.response_id == session.current_response_id:

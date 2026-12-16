@@ -12,12 +12,13 @@ This provider:
 
 from typing import Any
 
-from groq import Groq
+from groq import APIStatusError, Groq
 
 import httpx
 
 from voicestax.providers.llm.base import BaseLLMProvider
 from voicestax.utils.exceptions import (
+    LLMPermanentError,
     LLMStreamingError,
     LLMValidationError,
 )
@@ -26,6 +27,28 @@ from voicestax.utils.http import SSL_CONTEXT
 
 import hashlib
 _VALIDATED_KEYS: set[str] = set()
+
+# Failures that will repeat on every turn. 429 and 5xx are not here: rate
+# limits and server errors clear up on their own.
+_PERMANENT_HTTP_STATUS = {401, 402, 403, 404}
+_PERMANENT_REASONS = {
+    "invalid_api_key",
+    "model_not_found",
+    "model_decommissioned",
+    "model_terms_required",
+    "organization_restricted",
+    "blocked_api_access",
+}
+
+
+def _permanent_reason(exc: APIStatusError) -> str | None:
+    """A short reason code if retrying cannot help, otherwise None."""
+    body = exc.body if isinstance(exc.body, dict) else {}
+    error = body.get("error") if isinstance(body.get("error"), dict) else body
+    code = str(error.get("code") or "")
+    if exc.status_code in _PERMANENT_HTTP_STATUS or code in _PERMANENT_REASONS:
+        return code or f"http_{exc.status_code}"
+    return None
 
 
 class GroqLLMProvider(BaseLLMProvider):
@@ -196,7 +219,11 @@ class GroqLLMProvider(BaseLLMProvider):
             ) from exc
     
     def warmup(self) -> None:
-        """Send a 1-token request so the first real turn doesn't pay connection/cold-start cost."""
+        """Send a 1-token request so the first real turn doesn't pay connection/cold-start cost.
+
+        Raises LLMPermanentError if the request can never work (invalid key,
+        unknown model). Other failures are only logged.
+        """
         try:
             self.client.chat.completions.create(
                 model=self.model,
@@ -205,7 +232,11 @@ class GroqLLMProvider(BaseLLMProvider):
             )
             logger.info("%s [Groq] Warm-up complete", self.log_prefix)
         except Exception as exc:
-            logger.warning("%s [Groq] Warm-up failed (ignored): %s", self.log_prefix, exc)
+            logger.warning("%s [Groq] Warm-up failed: %s: %s",
+                           self.log_prefix, type(exc).__name__, str(exc)[:200])
+            reason = _permanent_reason(exc) if isinstance(exc, APIStatusError) else None
+            if reason:
+                raise LLMPermanentError(reason, str(exc)[:200]) from exc
     
     def _create_stream(
         self,
@@ -278,6 +309,10 @@ class GroqLLMProvider(BaseLLMProvider):
                     "Set llm_config={'model': '<one of these>'}.",
                     self.log_prefix, self.model, available,
                 )
+
+            reason = _permanent_reason(exc) if isinstance(exc, APIStatusError) else None
+            if reason:
+                raise LLMPermanentError(reason, str(exc)[:200]) from exc
 
             raise LLMStreamingError(
                 f"Groq chat streaming failed: {exc}"
