@@ -8,8 +8,14 @@ from pathlib import Path
 logger = logging.getLogger("voicestax")
 logger.addHandler(logging.NullHandler())
 
-_DEFAULT_LOG_FILE = Path(__file__).parent.parent.parent / "voicestax.log"
+_DEFAULT_LOG_FILE = Path("voicestax.log")      # relative to the working directory
 _listener: QueueListener | None = None
+
+
+def logging_is_configured() -> bool:
+    """True if the host application (or an earlier setup_logging call) set up logging."""
+    own = any(not isinstance(h, logging.NullHandler) for h in logger.handlers)
+    return own or bool(logging.getLogger().handlers)
 
 
 def setup_logging(

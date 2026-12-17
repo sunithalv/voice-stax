@@ -14,7 +14,7 @@ from typing import Optional
 
 from voicestax.config.settings import VoiceSettings, get_settings
 from voicestax._version import __version__
-from voicestax.utils.logger import setup_logging,logger
+from voicestax.utils.logger import setup_logging, logging_is_configured, logger
 
 
 def create_voice_app(
@@ -30,10 +30,12 @@ def create_voice_app(
 
     resolved_settings = get_settings(override=settings)
     
-    # Configure VoiceStax logging 
-    setup_logging(
-        level=resolved_settings.log_level,
-    )
+    # Configure logging only if nobody else has: a host application's handlers
+    # (or its own setup_logging call) are left alone.
+    if not logging_is_configured():
+        setup_logging(level=resolved_settings.log_level)
+    elif "log_level" in resolved_settings.model_fields_set:
+        logger.setLevel(resolved_settings.log_level.upper())
 
     logger.info("Creating VoiceStax FastAPI application")
 
