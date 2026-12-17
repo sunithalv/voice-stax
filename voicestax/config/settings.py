@@ -15,7 +15,11 @@ class VoiceSettings(BaseSettings):
 
     app_name: str = "VoiceStax"
 
+    # Environment variables and .env entries need the VOICESTAX_ prefix, so that
+    # unrelated ones such as LANGUAGE or LOG_LEVEL are not picked up. The API
+    # keys below are the exception. Values passed in code use the field name.
     model_config = SettingsConfigDict(
+        env_prefix="VOICESTAX_",
         env_file=".env",
         env_file_encoding="utf-8",
         case_sensitive=False,
@@ -36,9 +40,10 @@ class VoiceSettings(BaseSettings):
     language: str = "en"
 
     # API keys — loaded from .env
-    stt_api_key: Optional[str] = None
-    llm_api_key: Optional[str] = None
-    tts_api_key: Optional[str] = None
+    # An alias is read as written, without the VOICESTAX_ prefix.
+    stt_api_key: Optional[str] = Field(default=None, validation_alias="stt_api_key")
+    llm_api_key: Optional[str] = Field(default=None, validation_alias="llm_api_key")
+    tts_api_key: Optional[str] = Field(default=None, validation_alias="tts_api_key")
 
     # Provider selection
     stt_provider: str = "assemblyai"
