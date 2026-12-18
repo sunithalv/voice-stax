@@ -126,7 +126,7 @@ button:disabled {
   </div>
 </div>
 <script>
-const WS_URL = `${location.protocol === "https:" ? "wss" : "ws"}://${location.host}/ws/chat`;
+const WS_URL = `${location.protocol === "https:" ? "wss" : "ws"}://${location.host}/ws/chat${location.search}`;   // passes ?token=... to the server
 
 let ws;
 let audioContext = null;
