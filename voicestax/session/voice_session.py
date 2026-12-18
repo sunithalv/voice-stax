@@ -30,6 +30,11 @@ class SessionData:
     def __init__(self,settings:VoiceSettings):
         # Unique session identifier
         self.session_id: str = str(uuid.uuid4())
+
+        # Who is calling, as returned by the host application's authenticate
+        # function. None when no details were given. One user can have many
+        # sessions: session_id identifies the session, caller the user.
+        self.caller: Optional[dict[str, Any]] = None
         
         # Save the settings for the session
         self.settings=settings

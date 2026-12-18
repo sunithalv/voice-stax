@@ -5,6 +5,7 @@
 from fastapi import APIRouter, WebSocket, WebSocketDisconnect
 from starlette.websockets import WebSocketState
 import asyncio
+import inspect
 import json
 import math
 import struct
@@ -12,6 +13,7 @@ import time
 import re
 import numpy as np
 from collections import deque
+from collections.abc import Mapping
 from voicestax.session.voice_session import SessionData
 from voicestax.core.voice_agent import VoiceAgent
 from voicestax.core.chat_engine import ChatEngine
@@ -51,17 +53,80 @@ def _looks_cut_off(text: str) -> bool:
     t = (text or "").strip()
     return bool(t) and not t.endswith((".", "?", "!", "…", '"', "”"))
 
-# Creates the WebSocket router for the voice chat endpoint.
-def create_router(settings: VoiceSettings, custom_llm_provider=None) -> APIRouter:
+# A slow or hung authenticate function must not hold a connection open forever.
+AUTH_TIMEOUT_S = 5.0
+
+
+async def _authenticate(authenticate, websocket: WebSocket):
+    """Run the host's authenticate function. Returns (accepted, caller_details).
+
+    Fails closed: an exception, a timeout, or any result other than True or a
+    dict rejects the connection. Nothing from the connection (token, cookies,
+    query string) or from the returned details is logged.
     """
+    if authenticate is None:
+        return True, None
+    try:
+        async def run():
+            # A normal function runs in a worker thread so a slow database or
+            # network call cannot stall other sessions; an async one only creates
+            # its coroutine there and is awaited here.
+            result = await asyncio.to_thread(authenticate, websocket)
+            if inspect.isawaitable(result):
+                result = await result
+            return result
+
+        result = await asyncio.wait_for(run(), timeout=AUTH_TIMEOUT_S)
+    except asyncio.TimeoutError:
+        logger.warning("[AUTH] Rejected: authenticate took longer than %.1f s", AUTH_TIMEOUT_S)
+        return False, None
+    except Exception as exc:
+        logger.warning("[AUTH] Rejected: authenticate raised %s", type(exc).__name__)
+        return False, None
+
+    if result is True:
+        logger.info("[AUTH] Accepted (no caller details)")
+        return True, None
+    if isinstance(result, Mapping):
+        caller = dict(result)
+        logger.info("[AUTH] Accepted (caller details: %s)", ", ".join(map(str, caller)) or "none")
+        return True, caller
+    if result in (False, None):
+        logger.info("[AUTH] Rejected: authenticate refused the connection")
+    else:
+        logger.warning("[AUTH] Rejected: authenticate returned %s; expected True, False or a dict",
+                       type(result).__name__)
+    return False, None
+
+
+# Creates the WebSocket router for the voice chat endpoint.
+def create_router(settings: VoiceSettings, custom_llm_provider=None,
+                  authenticate=None) -> APIRouter:
+    """
+    `authenticate` is an optional function (normal or async) the host application
+    supplies. It receives the WebSocket before the connection is accepted and
+    returns True or a dict of caller details to accept, or False or None to refuse.
+    A dict is kept on the session as `session.caller`. It only says who is calling;
+    what that caller may do stays with the host application.
     Returns a configured APIRouter with the given settings baked in.
     Called once by create_voice_app() — settings are captured via closure.
     """
     router = APIRouter()
 
+    if authenticate is None:
+        logger.warning("[AUTH] No authenticate function was given: /ws/chat accepts "
+                       "any client and every connection can use your provider credits")
+
     # ── WebSocket endpoint for real-time voice chat ─────────────────────────────
     @router.websocket("/ws/chat")
     async def websocket_endpoint(websocket: WebSocket):
+        # Authenticate before accepting: a refused client gets an HTTP 403 and no
+        # session, STT, LLM or TTS provider is created for it.
+        accepted, caller = await _authenticate(authenticate, websocket)
+        if not accepted:
+            await websocket.close(code=1008)
+            return
+
         try:
             await websocket.accept()
             logger.info("✅ WebSocket connected")
@@ -70,6 +135,7 @@ def create_router(settings: VoiceSettings, custom_llm_provider=None) -> APIRoute
 
         # Initialize session state and providers
         session = SessionData(settings=settings)
+        session.caller = caller
         log_prefix=session.log_prefix()
         logger.info("%s Session started", log_prefix)
 
