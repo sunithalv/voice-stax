@@ -20,12 +20,19 @@ from voicestax.utils.logger import setup_logging, logging_is_configured, logger
 def create_voice_app(
     settings: Optional[VoiceSettings] = None,
     custom_llm_provider=None,
+    authenticate=None,
 ) -> FastAPI:
     """
     Create a configured FastAPI application for VoiceStax.
 
     If settings are provided, they override the defaults.
     Otherwise, settings are loaded from environment variables/.env.
+
+    authenticate: optional function (normal or async) that decides who may
+    connect. It receives the WebSocket before it is accepted and returns True or
+    a dict of caller details (kept on the session as `session.caller`) to accept,
+    or False or None to refuse. If it raises or takes longer than 5 s the
+    connection is refused. Without it, any client can connect.
     """
 
     resolved_settings = get_settings(override=settings)
@@ -54,6 +61,7 @@ def create_voice_app(
         create_router(
             resolved_settings,
             custom_llm_provider=custom_llm_provider,
+            authenticate=authenticate,
         )
     )
 
